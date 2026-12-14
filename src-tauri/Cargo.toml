@@ -1,0 +1,28 @@
+[package]
+name = "khapun"
+version = "0.1.0"
+description = "Multi-paste clipboard manager"
+edition = "2021"
+rust-version = "1.77.2"
+license = "GPL-3.0-only"
+
+[lib]
+name = "khapun_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+enigo = "0.6"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+sha2 = "0.11"
