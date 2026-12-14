@@ -489,6 +489,10 @@ fn paste_ids(app: &AppHandle, ids: &[i64], separator: Separator) -> Result<Paste
             show_window(app, label);
         }
     }
+    // After the windows are back, so the system dialog lands on top.
+    if outcome == PasteOutcome::CopiedOnly {
+        permissions::prompt_accessibility_once();
+    }
 
     if outcome == PasteOutcome::Pasted {
         {
