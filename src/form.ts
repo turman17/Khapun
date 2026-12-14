@@ -2,18 +2,21 @@
 // model that saves on change, and small DOM builders. DOM code stays thin.
 import { settingsApi, type PermissionKind, type PermissionState, type PermissionStatus, type Settings, type SettingsApi } from "./ipc";
 import { isMacPlatform, keyCaps } from "./hotkey";
+import { extApi, type ExtApi } from "./ipc-ext";
 
 export interface PageBackend {
   api: SettingsApi;
+  ext: ExtApi;
   hideWindow(): Promise<void>;
 }
 
 export async function loadBackend(): Promise<PageBackend> {
   // `import.meta.env.DEV` is false in production builds, so the mock is dropped there.
   if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
-    const { mockSettingsApi } = await import("./mock");
+    const { mockSettingsApi, mockExtApi } = await import("./mock");
     return {
       api: mockSettingsApi(),
+      ext: mockExtApi(),
       hideWindow: () => {
         console.info("[mock] hide window");
         return Promise.resolve();
@@ -21,12 +24,17 @@ export async function loadBackend(): Promise<PageBackend> {
     };
   }
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
-  return { api: settingsApi, hideWindow: () => getCurrentWindow().hide() };
+  return { api: settingsApi, ext: extApi, hideWindow: () => getCurrentWindow().hide() };
 }
 
 export type Os = "mac" | "windows" | "linux";
 
 export function currentOs(): Os {
+  // Mock sessions can pretend: `?os=linux`.
+  if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
+    const forced = new URLSearchParams(location.search).get("os");
+    if (forced === "mac" || forced === "windows" || forced === "linux") return forced;
+  }
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
   const platform = nav.userAgentData?.platform || nav.platform;
   if (isMacPlatform(platform)) return "mac";
@@ -38,20 +46,44 @@ export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** The last settings the backend accepted. Saves run one at a time, in order. */
+export type SettingsPatch = Partial<Settings> | ((fresh: Settings) => Partial<Settings>);
+
+/**
+ * The freshest settings this window knows. Saves run one at a time, in order,
+ * and merge only the changed fields into a snapshot read just before, so a
+ * stale window never reverts what another window or the tray saved.
+ */
 export class SettingsModel {
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly listeners = new Set<(settings: Settings) => void>();
 
   constructor(
-    private readonly api: SettingsApi,
+    private readonly api: Pick<SettingsApi, "getSettings" | "setSettings">,
     public current: Settings,
   ) {}
 
-  /** Resolves to null on success, or the backend's message; `current` is unchanged on error. */
-  save(patch: Partial<Settings>): Promise<string | null> {
+  /** Runs on every change of `current` (own saves and `settings-changed`). */
+  subscribe(listener: (settings: Settings) => void): void {
+    this.listeners.add(listener);
+  }
+
+  replace(next: Settings): void {
+    if (JSON.stringify(next) === JSON.stringify(this.current)) return;
+    this.current = next;
+    for (const listener of this.listeners) listener(next);
+  }
+
+  /**
+   * A function patch sees the fresh snapshot (for edits like adding to a list).
+   * Resolves to null on success, or the backend's message.
+   */
+  save(patch: SettingsPatch): Promise<string | null> {
     const run = async (): Promise<string | null> => {
       try {
-        this.current = await this.api.setSettings({ ...this.current, ...patch });
+        const fresh = await this.api.getSettings();
+        this.replace(fresh);
+        const changes = typeof patch === "function" ? patch(fresh) : patch;
+        this.replace(await this.api.setSettings({ ...fresh, ...changes }));
         return null;
       } catch (e) {
         return errorText(e);
@@ -78,13 +110,17 @@ export function keyCapsEl(accelerator: string, mac: boolean): HTMLElement {
   return wrap;
 }
 
+export function setSwitch(button: HTMLButtonElement, on: boolean): void {
+  button.setAttribute("aria-checked", String(on));
+}
+
 /** A switch (role="switch"); `onChange` returns false to flip it back. */
 export function switchEl(label: string, checked: boolean, onChange: (on: boolean) => Promise<boolean>): HTMLButtonElement {
   const button = el("button", "switch");
   button.type = "button";
   button.setAttribute("role", "switch");
   button.setAttribute("aria-label", label);
-  const set = (on: boolean): void => button.setAttribute("aria-checked", String(on));
+  const set = (on: boolean): void => setSwitch(button, on);
   set(checked);
   button.addEventListener("click", () => {
     const on = button.getAttribute("aria-checked") !== "true";
@@ -162,10 +198,14 @@ export function permissionCards(api: SettingsApi): { root: HTMLElement; start():
           const button = el("button", "button", PERMISSION_ACTIONS[s.kind]);
           button.type = "button";
           button.addEventListener("click", () => {
+            button.disabled = true;
+            showError(error, null);
+            // The keychain prompt shows during this call; re-poll right after.
             void api
               .openPermission(s.kind)
               .then(refresh)
-              .catch((e: unknown) => showError(error, errorText(e)));
+              .catch((e: unknown) => showError(error, errorText(e)))
+              .finally(() => (button.disabled = false));
           });
           const error = el("div", "field-error");
           error.hidden = true;

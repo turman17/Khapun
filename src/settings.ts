@@ -1,19 +1,36 @@
 // Settings window: left nav with Hotkeys, General, Security, Permissions, About.
 // Every control saves on change; a backend error shows under the field and the
-// control reverts to the last accepted value.
+// control reverts to the last accepted value. Saves from other windows arrive
+// as `settings-changed` and update the controls in place.
 import { DEFAULT_SETTINGS, SEPARATORS, type Separator, type Settings } from "./ipc";
 import { acceleratorFromKey, formatAccelerator } from "./hotkey";
-import { SettingsModel, currentOs, el, errorText, fieldRow, keyCapsEl, loadBackend, permissionCards, showError, switchEl } from "./form";
+import {
+  SettingsModel,
+  currentOs,
+  el,
+  errorText,
+  fieldRow,
+  keyCapsEl,
+  loadBackend,
+  permissionCards,
+  setSwitch,
+  showError,
+  switchEl,
+  type SettingsPatch,
+} from "./form";
+import { isHistoryLocked, splitFieldError, statsLocked } from "./ipc-ext";
+import { lockedPanel } from "./locked";
 import { showToast } from "./toast";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
 
-const { api } = await loadBackend();
+const { api, ext } = await loadBackend();
 const os = currentOs();
 const mac = os === "mac";
 const model = new SettingsModel(api, await api.getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)));
 const cards = permissionCards(api);
+void ext.onSettingsChanged((settings) => model.replace(settings));
 
 type PageId = "hotkeys" | "general" | "security" | "permissions" | "about";
 
@@ -21,18 +38,29 @@ type PageId = "hotkeys" | "general" | "security" | "permissions" | "about";
 const onShow = new Map<PageId, () => void>([["permissions", () => cards.start()]]);
 const onHide = new Map<PageId, () => void>([["permissions", () => cards.stop()]]);
 
-/** Save a patch; show the outcome under the field. Resolves to whether it was accepted. */
-async function save(patch: Partial<Settings>, error: HTMLElement): Promise<boolean> {
+/** Error lines of fields the backend may name in "field: message". */
+const fieldErrors = new Map<keyof Settings, HTMLElement>();
+
+/** Save a patch; show the outcome under the field the backend names, else this one. Resolves to whether it was accepted. */
+async function save(patch: SettingsPatch, error: HTMLElement): Promise<boolean> {
   const message = await model.save(patch);
-  showError(error, message);
-  return message === null;
+  showError(error, null);
+  if (message === null) return true;
+  const { field, text } = splitFieldError(message);
+  showError((field && fieldErrors.get(field)) || error, text);
+  return false;
 }
 
 function toggleRow(title: string, hint: string, key: "launchAtLogin" | "honourConcealed" | "ignoredAsSecret"): HTMLElement {
   let error: HTMLElement | null = null;
   const toggle = switchEl(title, model.current[key], (on) => (error ? save({ [key]: on }, error) : Promise.resolve(false)));
+  // A save in flight settles the switch itself.
+  model.subscribe((settings) => {
+    if (!toggle.disabled) setSwitch(toggle, settings[key]);
+  });
   const field = fieldRow(title, hint, toggle);
   error = field.error;
+  fieldErrors.set(key, error);
   return field.row;
 }
 
@@ -60,6 +88,7 @@ function recorder(key: HotkeyKey, hint: string, optional: boolean): HTMLElement 
   const controls = el("div", "recorder-wrap");
   controls.append(field);
   const row = fieldRow(HOTKEY_NAMES[key], hint, controls);
+  fieldErrors.set(key, row.error);
   let recording = false;
 
   const render = (): void => {
@@ -137,6 +166,9 @@ function recorder(key: HotkeyKey, hint: string, optional: boolean): HTMLElement 
     }
   });
 
+  model.subscribe(() => {
+    if (!recording && !field.disabled) render();
+  });
   render();
   return row.row;
 }
@@ -166,17 +198,27 @@ const SEPARATOR_LABELS: Record<Separator, string> = {
   none: "None",
 };
 
-function selectRow<T>(title: string, hint: string, options: { label: string; value: T }[], current: T, patch: (value: T) => Partial<Settings>): HTMLElement {
+function selectRow<T>(
+  title: string,
+  hint: string,
+  options: { label: string; value: T }[],
+  read: (settings: Settings) => T,
+  patch: (value: T) => Partial<Settings>,
+): HTMLElement {
   const box = el("select", "select");
   box.setAttribute("aria-label", title);
   options.forEach((o, i) => {
     const opt = el("option", "", o.label);
     opt.value = String(i);
-    opt.selected = o.value === current;
+    opt.selected = o.value === read(model.current);
     box.append(opt);
   });
   const row = fieldRow(title, hint, box);
   let last = box.value;
+  model.subscribe((settings) => {
+    const i = options.findIndex((o) => o.value === read(settings));
+    if (i >= 0) box.value = last = String(i);
+  });
   box.addEventListener("change", () => {
     const picked = options[Number(box.value)];
     if (!picked) return;
@@ -196,6 +238,10 @@ function historySizeRow(): HTMLElement {
   input.step = "100";
   input.value = String(model.current.historyCap);
   const row = fieldRow("History size", "Entries kept, from 100 to 2000.", input);
+  fieldErrors.set("historyCap", row.error);
+  model.subscribe((settings) => {
+    if (document.activeElement !== input) input.value = String(settings.historyCap);
+  });
   input.addEventListener("change", () => {
     const n = Number(input.value);
     if (!Number.isInteger(n) || n < 100 || n > 2000) {
@@ -255,14 +301,14 @@ function generalPage(): HTMLElement {
       "Keep history for",
       "Older entries that aren't favorites are removed.",
       RETENTION.map((r) => ({ label: r.label, value: r.days })),
-      model.current.retentionDays,
+      (s) => s.retentionDays,
       (days) => ({ retentionDays: days }),
     ),
     selectRow(
       "Default separator",
       "Put between entries when several are pasted.",
       SEPARATORS.map((sep) => ({ label: SEPARATOR_LABELS[sep], value: sep })),
-      model.current.defaultSeparator,
+      (s) => s.defaultSeparator,
       (sep) => ({ defaultSeparator: sep }),
     ),
     clearHistoryRow(),
@@ -292,7 +338,7 @@ function encryptionRow(): HTMLElement {
   const apply = async (on: boolean): Promise<boolean> => {
     try {
       const stats = await api.setEncryption(on);
-      model.current = { ...model.current, encryptHistory: stats.encrypted };
+      model.replace({ ...model.current, encryptHistory: stats.encrypted });
       if (row) showError(row.error, null);
       return stats.encrypted === on;
     } catch (e) {
@@ -318,6 +364,9 @@ function encryptionRow(): HTMLElement {
   };
   cancel.addEventListener("click", () => answer(false));
   go.addEventListener("click", () => answer(true));
+  model.subscribe((settings) => {
+    if (!toggle.disabled && pending === null) setSwitch(toggle, settings.encryptHistory);
+  });
 
   row = fieldRow("Encrypt history", `History on disk is AES-256 encrypted. ${KEY_LOCATIONS[os]}`, toggle);
   row.row.append(confirm);
@@ -340,7 +389,7 @@ function ignoredAppsRow(): HTMLElement {
   error.setAttribute("role", "alert");
   error.hidden = true;
   const text = el("div", "field-text");
-  text.append(el("div", "field-title", "Ignore copies from these apps"), el("div", "field-hint", "Matched by the name of the app you copied from."));
+  text.append(el("div", "field-title", "Ignore copies from these apps"), el("div", "field-hint", "Matches the app name as a whole word, case-insensitive."));
   box.append(text, chips, adder, error);
 
   const render = (): void => {
@@ -351,7 +400,7 @@ function ignoredAppsRow(): HTMLElement {
         remove.type = "button";
         remove.setAttribute("aria-label", `Remove ${app}`);
         remove.addEventListener("click", () => {
-          void save({ ignoredApps: model.current.ignoredApps.filter((a) => a !== app) }, error).then(render);
+          void save((fresh) => ({ ignoredApps: fresh.ignoredApps.filter((a) => a !== app) }), error).then(render);
         });
         chip.append(el("span", "", app), remove);
         return chip;
@@ -367,7 +416,8 @@ function ignoredAppsRow(): HTMLElement {
       showError(error, `${name} is already in the list`);
       return;
     }
-    void save({ ignoredApps: [...model.current.ignoredApps, name] }, error).then((ok) => {
+    const same = (a: string): boolean => a.toLowerCase() === name.toLowerCase();
+    void save((fresh) => ({ ignoredApps: fresh.ignoredApps.some(same) ? fresh.ignoredApps : [...fresh.ignoredApps, name] }), error).then((ok) => {
       if (ok) input.value = "";
       render();
     });
@@ -377,25 +427,42 @@ function ignoredAppsRow(): HTMLElement {
     if (e.key === "Enter") addApp();
   });
 
+  model.subscribe(render);
+  fieldErrors.set("ignoredApps", error);
   render();
   return box;
 }
 
-function blockedLine(): HTMLElement {
+/** The blocked counter, and the "can't be unlocked" panel while the key is missing. */
+function securityStatus(): { line: HTMLElement; locked: HTMLElement } {
   const line = el("p", "note");
+  const locked = el("div", "group-box locked-box");
+  locked.hidden = true;
+  const showLocked = (on: boolean): void => {
+    if (on && locked.childElementCount === 0) locked.append(lockedPanel({ reset: () => ext.resetHistory().then(refresh) }));
+    if (!on) locked.replaceChildren();
+    locked.hidden = !on;
+  };
   const refresh = (): void => {
     api
       .securityStats()
-      .then(({ blockedCopies: n }) => {
+      .then((stats) => {
+        const n = stats.blockedCopies;
         line.textContent = `Blocked ${n} ${n === 1 ? "copy" : "copies"} from password managers.`;
+        showLocked(statsLocked(stats));
       })
-      .catch((e: unknown) => (line.textContent = `Could not read the blocked count: ${errorText(e)}`));
+      .catch((e: unknown) => {
+        const isLocked = isHistoryLocked(e);
+        line.textContent = isLocked ? "" : `Could not read the blocked count: ${errorText(e)}`;
+        showLocked(isLocked);
+      });
   };
   onShow.set("security", refresh);
-  return line;
+  return { line, locked };
 }
 
 function securityPage(): HTMLElement {
+  const status = securityStatus();
   const page = section(
     "Security",
     encryptionRow(),
@@ -403,7 +470,10 @@ function securityPage(): HTMLElement {
     ignoredAppsRow(),
     toggleRow("Store as Secret instead of ignoring", "Keep copies from ignored apps, but as secrets in the keychain.", "ignoredAsSecret"),
   );
-  page.append(blockedLine());
+  page.append(status.line);
+  // Under the heading, above the controls.
+  page.insertBefore(status.locked, page.children[1] ?? null);
+  if (os === "linux") page.insertBefore(el("p", "platform-note", "On Linux, password-manager detection is limited; see README."), status.locked);
   return page;
 }
 
@@ -426,9 +496,14 @@ function permissionsPage(): HTMLElement {
 function aboutPage(): HTMLElement {
   const page = el("div", "section about");
   const repo = el("p", "selectable", "https://github.com/turman17/khapun");
+  const version = el("p", "about-version", "Version");
+  void ext
+    .appVersion()
+    .then((v) => (version.textContent = `Version ${v}`))
+    .catch((e: unknown) => console.error("Could not read the version", e));
   page.append(
     el("h2", "about-name", "Khapun"),
-    el("p", "about-version", "Version 0.1.0"),
+    version,
     el("p", "", "Copy many snippets, pick several by number, paste them all at once. Named after хапун, the Ukrainian grabber spirit."),
     el("p", "field-hint", "Licensed under GPL-3.0. No network, no telemetry."),
     repo,
