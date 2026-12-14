@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Entry } from "./ipc";
-import { circled, copiedLabel, dayLabel, groupByDay, joinTexts, matchesFavorite, parseSeparator, preview, textStats } from "./list";
+import { circled, clipboardStatus, copiedLabel, dayLabel, groupByDay, joinTexts, matchesFavorite, parseSeparator, preview, textStats } from "./list";
 
 const entry = (over: Partial<Entry>): Entry => ({
   id: 1,
@@ -103,4 +103,10 @@ test("joinTexts joins in order with the chosen separator", () => {
   expect(joinTexts(["b", "a"], "space")).toBe("b a");
   expect(joinTexts(["b", "a"], "none")).toBe("ba");
   expect(textStats(joinTexts(["one two", "three"], "newline"))).toEqual({ characters: 13, words: 3 });
+});
+
+test("clipboardStatus names the count and the paste shortcut", () => {
+  expect(clipboardStatus(0, true)).toBe("Nothing selected");
+  expect(clipboardStatus(1, true)).toBe("1 entry on clipboard · ⌘V anywhere");
+  expect(clipboardStatus(3, false)).toBe("3 entries on clipboard · Ctrl+V anywhere");
 });

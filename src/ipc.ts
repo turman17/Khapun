@@ -11,6 +11,7 @@
 //   set_secret(id, secret: boolean) -> Entry
 //   reveal_secret(id) -> string
 //   paste_entries(ids: number[], separator: Separator) -> PasteOutcome
+//   copy_entries(ids: number[], separator: Separator)
 //   set_paused(paused: boolean)
 //   open_accessibility_settings()
 // Events (Rust -> UI):
@@ -80,6 +81,11 @@ export function revealSecret(id: number): Promise<string> {
 
 export function pasteEntries(ids: number[], separator: Separator): Promise<PasteOutcome> {
   return invoke("paste_entries", { ids, separator });
+}
+
+/** Clipboard only: no hiding, no keystrokes, not recorded as a new entry. */
+export function copyEntries(ids: number[], separator: Separator): Promise<void> {
+  return invoke("copy_entries", { ids, separator });
 }
 
 export function setPaused(paused: boolean): Promise<void> {

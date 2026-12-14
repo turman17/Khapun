@@ -231,6 +231,31 @@ test("click toggles and highlights", () => {
   expect(sel.orderedSelectedIds()).toEqual([]);
 });
 
+test("highlight moves the highlight without ticking", () => {
+  const { sel, changes } = setup();
+  sel.click(101);
+  sel.highlight(105);
+  expect(sel.state().highlighted).toBe(105);
+  expect(sel.orderedSelectedIds()).toEqual([101]);
+  sel.highlight(105);
+  expect(sel.orderedSelectedIds()).toEqual([101]);
+  expect(changes.at(-1)?.highlighted).toBe(105);
+});
+
+test("highlight ignores ids that are not visible", () => {
+  const { sel, changes } = setup(5);
+  sel.highlight(999);
+  expect(sel.state().highlighted).toBe(100);
+  expect(changes).toHaveLength(0);
+});
+
+test("shiftClick ranges from a plain-click highlight", () => {
+  const { sel } = setup();
+  sel.highlight(102);
+  sel.shiftClick(104);
+  expect(sel.orderedSelectedIds()).toEqual([102, 103, 104]);
+});
+
 test("shiftClick selects range from highlight in visual order", () => {
   const { sel } = setup();
   sel.click(105);

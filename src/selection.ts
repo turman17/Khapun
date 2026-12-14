@@ -125,6 +125,14 @@ export class Selection {
     this.emit();
   }
 
+  /** Plain click: move the highlight without touching the ticked set. */
+  highlight(id: number): void {
+    if (!this.visibleIds.includes(id)) return;
+    this.highlighted = id;
+    this.emit();
+  }
+
+  /** Tick-circle click or Cmd/Ctrl+click: toggle the tick and highlight. */
   click(id: number): void {
     if (!this.visibleIds.includes(id)) return;
     this.toggle(id);

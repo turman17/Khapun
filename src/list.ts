@@ -1,7 +1,8 @@
 /// <reference types="vite/client" />
 // Shared two-pane shell for the History and Favorites windows: filter bar,
 // day-grouped numbered list on the left, preview + Information on the right,
-// footer with the separator, "Paste N" and the Actions menu.
+// footer with the live clipboard status, "Paste N" and the Actions menu.
+// Ticked entries are copied to the clipboard as soon as the set changes.
 // Pure helpers at the top (unit tested); DOM code below stays thin.
 
 import { invoke } from "@tauri-apps/api/core";
@@ -42,6 +43,13 @@ const JOINERS: Record<Separator, string> = { newline: "\n", blankLine: "\n\n", s
 /** The text a paste of `texts` produces, mirroring the Rust join. */
 export function joinTexts(texts: readonly string[], separator: Separator): string {
   return texts.join(JOINERS[separator]);
+}
+
+/** Footer status for the live clipboard: what Cmd/Ctrl+V pastes right now. */
+export function clipboardStatus(ticked: number, mac: boolean): string {
+  if (ticked === 0) return "Nothing selected";
+  const what = ticked === 1 ? "1 entry" : `${ticked} entries`;
+  return `${what} on clipboard · ${mac ? "⌘V" : "Ctrl+V"} anywhere`;
 }
 
 /** Favorites search: label always, content only for non-secret entries. */
@@ -108,6 +116,7 @@ export interface Api {
   setSecret: typeof ipc.setSecret;
   revealSecret: typeof ipc.revealSecret;
   pasteEntries: typeof ipc.pasteEntries;
+  copyEntries: typeof ipc.copyEntries;
   onHistoryChanged: typeof ipc.onHistoryChanged;
   openAccessibilitySettings(): Promise<void>;
   hideWindow(): Promise<void>;
@@ -130,6 +139,7 @@ function tauriApi(): Api {
     setSecret: ipc.setSecret,
     revealSecret: ipc.revealSecret,
     pasteEntries: ipc.pasteEntries,
+    copyEntries: ipc.copyEntries,
     onHistoryChanged: ipc.onHistoryChanged,
     openAccessibilitySettings: () => invoke("open_accessibility_settings"),
     hideWindow: () => win.hide(),
@@ -220,6 +230,7 @@ const SEPARATOR_LABELS: Record<Separator, string> = {
   none: "Nothing",
 };
 const UNDO_MS = 5000;
+const COPY_DEBOUNCE_MS = 150;
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 
 const realClock: Clock = {
@@ -279,8 +290,11 @@ export function mountList(cfg: ListConfig): ListView {
   detail.append(previewHead, previewText, info);
   body.append(listPane, detail);
 
-  // Footer: separator indicator | Paste N, Actions.
+  // Footer: live clipboard status with the separator | Paste N, Actions.
   const footer = el("footer", "footer");
+  const status = el("div", "status");
+  const statusText = el("span", "status-text");
+  status.setAttribute("aria-live", "polite");
   const separatorButton = button("separator-indicator", "");
   separatorButton.title = "Separator between pasted entries (click to change)";
   const pill = el("div", "pill");
@@ -290,7 +304,8 @@ export function mountList(cfg: ListConfig): ListView {
   actionsButton.setAttribute("aria-haspopup", "menu");
   pill.append(pasteButton, el("span", "pill-divider"), actionsButton);
   const menu = createMenu(() => actionsButton.setAttribute("aria-expanded", "false"));
-  footer.append(separatorButton, el("span", "spacer"), pill, menu.element);
+  status.append(separatorButton, statusText);
+  footer.append(status, el("span", "spacer"), pill, menu.element);
 
   root.replaceChildren(header, body, footer);
 
@@ -303,6 +318,9 @@ export function mountList(cfg: ListConfig): ListView {
   const pendingRemoval = new Set<number>();
   let separator = parseSeparator(localStorage.getItem(SEPARATOR_KEY));
   const selection = new Selection(realClock, paint);
+  /** Ticked ids + separator last sent to the clipboard (or queued to be). */
+  let copiedKey = "";
+  let copyTimer: number | undefined;
 
   function setSeparator(s: Separator): void {
     separator = s;
@@ -316,10 +334,11 @@ export function mountList(cfg: ListConfig): ListView {
       const order = selection.selectionBadge(id);
       row.classList.toggle("selected", order !== null);
       row.setAttribute("aria-selected", String(order !== null));
-      const num = row.querySelector<HTMLElement>(".num");
-      if (num) {
-        num.textContent = order === null ? String(selection.displayNumber(id) ?? "") : circled(order);
-        num.classList.toggle("badge", order !== null);
+      const tick = row.querySelector<HTMLElement>(".tick");
+      if (tick) {
+        tick.textContent = order === null ? String(selection.displayNumber(id) ?? "") : circled(order);
+        tick.classList.toggle("on", order !== null);
+        tick.setAttribute("aria-checked", String(order !== null));
       }
       row.classList.toggle("highlighted", id === state.highlighted);
     }
@@ -332,7 +351,26 @@ export function mountList(cfg: ListConfig): ListView {
     const n = state.selected.length;
     pasteButton.innerHTML = `<span>${n > 0 ? `Paste ${n}` : "Paste"}</span><kbd>${svg("enter")}</kbd>`;
     pasteButton.disabled = state.visibleIds.length === 0;
+    statusText.textContent = clipboardStatus(n, IS_MAC);
+    status.classList.toggle("live", n > 0);
+    syncClipboard(state.selected);
     paintDetail(state);
+  }
+
+  /** Keep the clipboard equal to the ticked entries; an empty set leaves it alone. */
+  function syncClipboard(ids: readonly number[]): void {
+    const key = ids.length === 0 ? "" : `${ids.join(",")}|${separator}`;
+    if (key === copiedKey) return;
+    copiedKey = key;
+    window.clearTimeout(copyTimer);
+    if (key === "") return;
+    const picked = [...ids];
+    copyTimer = window.setTimeout(() => {
+      api.copyEntries(picked, separator).catch((e: unknown) => {
+        copiedKey = "";
+        reportError("Could not copy", e);
+      });
+    }, COPY_DEBOUNCE_MS);
   }
 
   function infoRow(row: InfoRow): HTMLElement {
@@ -408,9 +446,13 @@ export function mountList(cfg: ListConfig): ListView {
     const content = el("span", entry.isSecret ? "row-content masked" : "row-content");
     content.textContent = entry.isSecret ? MASK : preview(entry.content);
     text.append(content);
-    const num = el("span", "num");
-    num.textContent = String(index + 1);
-    row.append(glyph, text, num);
+    // Shows the entry number; hover turns it into an empty circle, ticked into ①②③.
+    const tick = el("span", "tick");
+    tick.textContent = String(index + 1);
+    tick.setAttribute("role", "checkbox");
+    tick.setAttribute("aria-label", "Tick for paste");
+    tick.title = "Tick (or Cmd/Ctrl+click the row)";
+    row.append(glyph, text, tick);
     rows.set(entry.id, row);
     return row;
   }
@@ -471,14 +513,35 @@ export function mountList(cfg: ListConfig): ListView {
     });
   }
 
-  async function paste(): Promise<void> {
+  /** The ticked entries in order, or the highlighted one when nothing is ticked. */
+  function targetIds(): number[] {
     // Enter right after Shift+digit: count the number still being typed.
     if (selection.state().pendingDigits !== "") {
       selection.keyUp({ code: "ShiftLeft", key: "Shift", shiftKey: false, metaKey: false, ctrlKey: false });
     }
     const state = selection.state();
-    const ids = state.selected.length > 0 ? selection.orderedSelectedIds() : state.highlighted === null ? [] : [state.highlighted];
+    if (state.selected.length > 0) return selection.orderedSelectedIds();
+    return state.highlighted === null ? [] : [state.highlighted];
+  }
+
+  /** Copy now (no debounce) and hide, so the user pastes with Cmd/Ctrl+V. */
+  async function copyAndClose(): Promise<void> {
+    const ids = targetIds();
     if (ids.length === 0) return;
+    window.clearTimeout(copyTimer);
+    try {
+      await api.copyEntries(ids, separator);
+      selection.clear();
+      await api.hideWindow();
+    } catch (error) {
+      reportError("Could not copy", error);
+    }
+  }
+
+  async function paste(): Promise<void> {
+    const ids = targetIds();
+    if (ids.length === 0) return;
+    window.clearTimeout(copyTimer);
     try {
       const outcome = await api.pasteEntries(ids, separator);
       selection.clear();
@@ -504,6 +567,8 @@ export function mountList(cfg: ListConfig): ListView {
       items.push(...cfg.actions(highlighted, entries.indexOf(highlighted), entries.length), { kind: "divider" });
     }
     items.push(
+      { kind: "item", label: "Copy & close", run: () => void copyAndClose(), disabled: entries.length === 0 },
+      { kind: "divider" },
       { kind: "item", label: "Select all", run: () => selection.selectAll(), disabled: entries.length === 0 },
       { kind: "item", label: "Clear selection", run: () => selection.clear(), disabled: state.selected.length === 0 },
       { kind: "divider" },
@@ -533,7 +598,8 @@ export function mountList(cfg: ListConfig): ListView {
     const id = Number(e.target.closest<HTMLElement>(".row")?.dataset.id);
     if (!Number.isFinite(id)) return;
     if (e.shiftKey) selection.shiftClick(id);
-    else selection.click(id);
+    else if (e.metaKey || e.ctrlKey || e.target.closest(".tick")) selection.click(id);
+    else selection.highlight(id);
   });
   pasteButton.addEventListener("click", () => void paste());
   actionsButton.addEventListener("click", toggleMenu);
@@ -564,7 +630,7 @@ export function mountList(cfg: ListConfig): ListView {
     if (e.key === "Enter") {
       if (e.isComposing || t instanceof HTMLButtonElement) return;
       e.preventDefault();
-      void paste();
+      void (e.metaKey || e.ctrlKey ? copyAndClose() : paste());
       return;
     }
     if (selection.keyDown(e)) {

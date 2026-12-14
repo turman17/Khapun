@@ -110,6 +110,7 @@ pub fn run() {
             commands::set_secret,
             commands::reveal_secret,
             commands::paste_entries,
+            commands::copy_entries,
             commands::open_accessibility_settings,
         ])
         .setup(|app| {

@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ipc::{Entry, ListQuery, MoveDirection, PasteOutcome, Separator, HISTORY_CHANGED};
-use crate::paste::{self, ArboardClipboard, EnigoKeystrokes, Keystrokes, PasteError};
+use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
 use crate::secrets::{secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
 use crate::watcher::WatcherFlags;
@@ -53,6 +53,34 @@ fn entry_text(store: &Store, secrets: &dyn SecretStore, id: i64) -> Result<Strin
         .map_err(to_ipc)?
         .unwrap_or_else(|| secret_key(id));
     secrets.get(&key).map_err(secret_to_ipc)
+}
+
+/// The entries' texts (secrets resolved) joined in the given order.
+fn joined_text(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    ids: &[i64],
+    separator: Separator,
+) -> Result<String, String> {
+    let texts = ids
+        .iter()
+        .map(|&id| entry_text(store, secrets, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(paste::join(&texts, separator))
+}
+
+/// Write our own text to the clipboard without the watcher recording it.
+fn copy_text(
+    text: &str,
+    clipboard: &mut dyn Clipboard,
+    flags: &WatcherFlags,
+) -> Result<(), String> {
+    flags.expect_own_write(text);
+    clipboard.set_text(text).map_err(|err| {
+        // Nothing reached the clipboard, so there is nothing to skip.
+        flags.clear_own_write();
+        err.to_string()
+    })
 }
 
 /// Move the content into the keychain, then blank it in the database.
@@ -230,13 +258,7 @@ pub fn paste_entries(
     ids: Vec<i64>,
     separator: Separator,
 ) -> Result<PasteOutcome, String> {
-    let texts = {
-        let store = state.store()?;
-        ids.iter()
-            .map(|&id| entry_text(&store, state.secrets.as_ref(), id))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let text = paste::join(&texts, separator);
+    let text = joined_text(&*state.store()?, state.secrets.as_ref(), &ids, separator)?;
 
     // Our own clipboard write must not come back as a new history entry.
     state.flags.expect_own_write(&text);
@@ -279,6 +301,19 @@ pub fn paste_entries(
     Ok(outcome)
 }
 
+/// Put the joined entries on the clipboard only: no hiding, no keystrokes.
+/// The UI calls it whenever the ticked set changes, so Cmd/Ctrl+V works anywhere.
+#[tauri::command]
+pub fn copy_entries(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    separator: Separator,
+) -> Result<(), String> {
+    let text = joined_text(&*state.store()?, state.secrets.as_ref(), &ids, separator)?;
+    let mut clipboard = ArboardClipboard::new().map_err(|err| err.to_string())?;
+    copy_text(&text, &mut clipboard, &state.flags)
+}
+
 #[tauri::command]
 pub fn open_accessibility_settings() {
     paste::open_accessibility_settings();
@@ -288,6 +323,7 @@ pub fn open_accessibility_settings() {
 mod tests {
     use super::*;
     use crate::secrets::InMemorySecretStore;
+    use crate::watcher::{ClipboardSource, Watcher};
 
     fn setup(content: &str) -> (Store, InMemorySecretStore, i64) {
         let mut store = Store::open_in_memory().unwrap();
@@ -378,6 +414,75 @@ mod tests {
         fn delete(&self, _: &str) -> Result<(), SecretError> {
             Err(SecretError::StorageUnavailable)
         }
+    }
+
+    #[test]
+    fn joined_text_resolves_secrets_in_order() {
+        let (mut store, secrets, id) = setup("hunter2");
+        make_secret(&mut store, &secrets, id).unwrap();
+        let plain = store.record("login").unwrap().id;
+
+        let text = joined_text(&store, &secrets, &[plain, id], Separator::Newline).unwrap();
+        assert_eq!(text, "login\nhunter2");
+        assert!(joined_text(&store, &secrets, &[999], Separator::Space).is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeClipboard {
+        text: Option<String>,
+        broken: bool,
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn set_text(&mut self, s: &str) -> Result<(), PasteError> {
+            if self.broken {
+                return Err(PasteError::Clipboard);
+            }
+            self.text = Some(s.to_string());
+            Ok(())
+        }
+    }
+
+    /// A system clipboard that always holds the same text.
+    struct Fixed(String);
+
+    impl ClipboardSource for Fixed {
+        fn read_text(&mut self) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn copy_text_writes_and_marks_it_as_our_own() {
+        let flags = Arc::new(WatcherFlags::default());
+        let mut clipboard = FakeClipboard::default();
+        copy_text("a\nb", &mut clipboard, &flags).unwrap();
+        assert_eq!(clipboard.text.as_deref(), Some("a\nb"));
+
+        let mut watcher = Watcher::new(flags);
+        let mut last = None;
+        assert_eq!(
+            watcher.poll_once(&mut Fixed("a\nb".into()), &mut last),
+            None
+        );
+    }
+
+    #[test]
+    fn copy_text_failure_drops_the_marker() {
+        let flags = Arc::new(WatcherFlags::default());
+        let mut clipboard = FakeClipboard {
+            broken: true,
+            ..Default::default()
+        };
+        assert!(copy_text("x", &mut clipboard, &flags).is_err());
+
+        // The user copying the same text later is still recorded.
+        let mut watcher = Watcher::new(flags);
+        let mut last = None;
+        assert_eq!(
+            watcher.poll_once(&mut Fixed("x".into()), &mut last),
+            Some("x".into())
+        );
     }
 
     #[test]
