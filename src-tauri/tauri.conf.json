@@ -85,13 +85,53 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "app",
+      "dmg",
+      "msi",
+      "nsis",
+      "deb",
+      "appimage"
+    ],
+    "category": "Utility",
+    "shortDescription": "Multi-paste clipboard manager",
+    "longDescription": "Khapun keeps everything you copy, numbered. Open the history with a hotkey, pick several entries by number and paste them all at once. Starred snippets live in a Favorites window; secret ones stay in the OS keychain. Plain text, offline, no telemetry.",
+    "copyright": "Copyright © 2026 Turman. Licensed under GPL-3.0.",
+    "publisher": "Turman",
+    "license": "GPL-3.0-only",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    },
+    "windows": {
+      "wix": {
+        "language": [
+          "en-US"
+        ]
+      },
+      "nsis": {
+        "languages": [
+          "English"
+        ],
+        "installMode": "currentUser"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libxdo3",
+          "libayatana-appindicator3-1"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
   }
 }

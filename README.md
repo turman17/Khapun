@@ -26,12 +26,29 @@ Name: хапун, the Ukrainian folk "grabber" spirit — it grabs everything yo
 
 ## Install
 
-Pre-built binaries: not yet; build from source.
+Download one file for your system from the [latest release](https://github.com/turman17/Khapun/releases/latest):
+
+| System | Download | First run |
+|---|---|---|
+| macOS 13+, Apple silicon | `Khapun_<version>_aarch64.dmg` | Drag Khapun to Applications and open it. If macOS says it "cannot be opened" or "is damaged", run `xattr -dr com.apple.quarantine /Applications/Khapun.app` once in Terminal, then open it again. Grant Accessibility when the Welcome window asks. |
+| macOS 13+, Intel | `Khapun_<version>_x64.dmg` | Same as above. (`Khapun_<version>_universal.dmg` runs on both.) |
+| Windows 10+ (x64) | `Khapun_<version>_x64-setup.exe` (or the `.msi`) | Until the installer is signed, SmartScreen warns: click **More info → Run anyway**. |
+| Ubuntu 22.04+ / Debian (x64) | `Khapun_<version>_amd64.deb` | `sudo apt install ./Khapun_<version>_amd64.deb` |
+| Other Linux (x64) | `Khapun_<version>_amd64.AppImage` | `chmod +x Khapun_*.AppImage`, then run it. |
+
+Homebrew on macOS: `brew install --cask turman17/tap/khapun`, then the same `xattr` line.
+
+Notes:
+
+- macOS builds are not notarized yet. After an update, macOS may ask for Accessibility again: remove the old Khapun entry in System Settings > Privacy & Security > Accessibility and add the new one.
+- Linux on Wayland: global hotkeys and synthesized paste depend on the compositor. Where they are unavailable, open Khapun from the tray; it copies the joined text for you to paste with Ctrl+V. An X11 session works fully.
+
+### Build from source
 
 ```bash
 bun install
 bun tauri dev      # run locally
-bun tauri build    # release build
+bun tauri build    # release build; installers land in src-tauri/target/release/bundle
 ```
 
 Prerequisites:
@@ -45,6 +62,8 @@ Prerequisites:
     libayatana-appindicator3-dev librsvg2-dev \
     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev
   ```
+
+Cutting a release: see [RELEASING.md](RELEASING.md).
 
 ## Permissions
 
