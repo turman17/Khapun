@@ -37,6 +37,8 @@ Hand-tested on macOS. Windows and Linux currently only compile and pass CI as of
 | Feature | macOS | Windows | Linux |
 |---|---|---|---|
 | History & multi-paste | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Images, links & files in History | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Popup over full-screen apps | built in CI, manual hand test pending | n/a | n/a |
 | Direct paste (Accessibility) | tested | built in CI, not yet hand-tested | limited (Wayland) |
 | Password-manager blocking | tested | built in CI, not yet hand-tested | limited under Wayland |
 | Encrypted history | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
@@ -52,6 +54,8 @@ Hand-tested on macOS. Windows and Linux currently only compile and pass CI as of
 - The clipboard keeps updating live while History is open, so a fresh copy appears as entry 1 without closing the window.
 - Enter pastes the selection, joined with your separator; Cmd/Ctrl+Enter copies it instead of pasting.
 - Favorites keep starred entries in their own window; a favorite can be marked Secret, moving its content to the OS keychain.
+- Screenshots and copied images show up with a thumbnail and preview; a single-URL copy becomes a Link with "Open", and Finder/Explorer file copies become Files with "Reveal".
+- On macOS the History hotkey raises the popup over full-screen apps too, on the display under the mouse cursor.
 
 ## Shortcuts
 
@@ -104,6 +108,7 @@ Cutting a release: see [RELEASING.md](RELEASING.md).
 - Copies marked concealed or transient by password managers, and copies made while an app on the ignore list (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, Enpass, Keychain Access, Passwords) is in front, are not recorded. Settings shows how many were blocked.
 - On Linux under Wayland, Khapun only sees the frontmost app through XWayland, so the ignore list can miss native Wayland apps; the `x-kde-passwordManagerHint` flag (set by KeePassXC) is still honored either way.
 - Encryption at rest (on by default): entry text and labels in `khapun.db` are AES-256-GCM, key in the OS keychain (service `khapun`, account `history-key`). Not covered: timestamps, source app name, favorite order, and a hash of each entry used to spot re-copies.
+- Image files under `<app data>/media/` are stored unencrypted on disk even with history encryption on.
 
 ## Where data lives
 

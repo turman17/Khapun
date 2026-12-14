@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- History popup shows over full-screen apps on macOS, on the display under the mouse cursor.
+- Images and screenshots recorded in History with thumbnails and a preview; pasting a selection with images sends each entry in order.
+- Links (a copy that is a single URL) get an "Open" action; Finder/Explorer file copies are recorded as paths with a "Reveal" action.
+- Media size and "Clear images" in Settings › General.
+- The system Accessibility prompt appears on the first blocked paste, instead of only the toast.
+- macOS releases are signed with a stable identity when the certificate secrets are set, so the Accessibility grant survives updates.
+
+### Changed
+
+- Image files on disk are not encrypted even when history encryption is on (see Security in the README).
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

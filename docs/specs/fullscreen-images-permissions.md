@@ -30,3 +30,7 @@ Users / context: Yuriy on macOS (M-series); Windows and Linux keep working. Buil
 
 ## Open questions
 - (none; defaults above are the proposal)
+
+## Deviations
+- Image files stay unencrypted on disk even with history encryption on; only metadata in SQLite is encrypted.
+- `CanJoinAllSpaces` and `MoveToActiveSpace` cannot be combined on the same window (AppKit throws), so History uses `CanJoinAllSpaces` and Favorites uses `MoveToActiveSpace`.
