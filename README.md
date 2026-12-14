@@ -70,7 +70,7 @@ Hand-tested on macOS. Windows and Linux currently only compile and pass CI as of
 
 | System | Download | First run |
 |---|---|---|
-| macOS 13+, Apple silicon | `Khapun_<version>_aarch64.dmg` | Drag Khapun to Applications and open it. If macOS says it "cannot be opened" or "is damaged", run `xattr -dr com.apple.quarantine /Applications/Khapun.app` once, then open it again. Grant Accessibility when the Welcome window asks. |
+| macOS 13+, Apple silicon | `Khapun_<version>_aarch64.dmg` | Drag Khapun to Applications and open it. If macOS says it "cannot be opened" or "is damaged", run `xattr -dr com.apple.quarantine /Applications/Khapun.app` once, then open it again. Grant Accessibility when the Welcome window asks; once releases are signed with a stable identity (see [RELEASING.md](RELEASING.md)), that grant persists across updates. |
 | macOS 13+, Intel | `Khapun_<version>_x64.dmg` | Same as above. |
 | Windows 10+ (x64) | `Khapun_<version>_x64-setup.exe` (or `.msi`) | Unsigned for now; SmartScreen shows **More info → Run anyway**. |
 | Ubuntu 22.04+ / Debian (x64) | `Khapun_<version>_amd64.deb` | `sudo apt install ./Khapun_<version>_amd64.deb` |

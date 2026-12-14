@@ -130,36 +130,49 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      # Real signing and notarization (needs a paid Apple Developer account). Add the secrets
-      # listed in RELEASING.md, uncomment this step and the APPLE_* lines below, and remove
-      # the ad-hoc APPLE_SIGNING_IDENTITY line.
-      #
-      # - name: Import the Apple signing certificate
-      #   if: runner.os == 'macOS'
-      #   env:
-      #     APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      #     APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      #     KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-      #   run: |
-      #     echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
-      #     security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-      #     security default-keychain -s build.keychain
-      #     security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-      #     security set-keychain-settings -t 3600 -u build.keychain
-      #     security import certificate.p12 -k build.keychain \
-      #       -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-      #     security set-key-partition-list -S apple-tool:,apple:,codesign: \
-      #       -s -k "$KEYCHAIN_PASSWORD" build.keychain
-      #     rm certificate.p12
+      # Stable-identity signing with an "Apple Development" certificate (see RELEASING.md): keeps
+      # the Accessibility grant across updates. Needs no paid account, but cannot notarize.
+      # Falls back to ad-hoc (no secrets) below when APPLE_CERTIFICATE_P12 is not set.
+      - name: Import the Apple Development signing certificate
+        id: apple-cert
+        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 != ''
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain_path="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -base64 24)"
+          cert_path="$RUNNER_TEMP/certificate.p12"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -t 3600 -u "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$cert_path" -k "$keychain_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain_path"
+          existing_keychains=$(security list-keychains -d user | sed 's/[][:space:]*"//g')
+          security list-keychains -d user -s "$keychain_path" $existing_keychains
+          rm -f "$cert_path"
+
+          identity=$(security find-identity -v -p codesigning "$keychain_path" \
+            | awk -F'"' '/Apple Development/ {print $2; exit}')
+          if [ -z "$identity" ]; then
+            echo "::error::no \"Apple Development\" identity found in the imported certificate"
+            exit 1
+          fi
+          echo "KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
+          echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
 
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Ad-hoc signature on macOS: no secrets needed. Users clear the quarantine flag once.
-          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # Signed with the imported identity when the secrets are present, ad-hoc otherwise
+          # (no secrets needed for ad-hoc; users clear the quarantine flag once).
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && (env.APPLE_SIGNING_IDENTITY || '-') || '' }}
+          # Real notarization needs a paid Apple Developer account (Developer ID cert, not Apple
+          # Development) — not set up here. See RELEASING.md.
           # APPLE_ID: ${{ secrets.APPLE_ID }}
           # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -167,3 +180,7 @@ jobs:
           tauriScript: bun tauri
           args: --target ${{ matrix.target }}
           releaseId: ${{ needs.create-release.outputs.release-id }}
+
+      - name: Remove the temporary signing keychain
+        if: always() && runner.os == 'macOS' && env.KEYCHAIN_PATH != ''
+        run: security delete-keychain "$KEYCHAIN_PATH" || true
