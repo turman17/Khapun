@@ -3,22 +3,33 @@
 //! re-query when the list changed. Errors become user-explainable strings here.
 
 use std::cell::Cell;
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 
-use crate::ipc::{Entry, ListQuery, MoveDirection, PasteOutcome, Separator, HISTORY_CHANGED};
+use crate::ipc::{
+    Entry, ListQuery, MoveDirection, PasteOutcome, PermissionKind, PermissionStatus, SecurityStats,
+    Separator, Settings, WindowLabel, HISTORY_CHANGED,
+};
 use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
 use crate::secrets::{secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
 use crate::watcher::WatcherFlags;
-use crate::{show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW};
+use crate::{
+    hotkeys, permissions, settings, show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW,
+    SETTINGS_WINDOW, WELCOME_WINDOW,
+};
 
 /// Managed app state shared by commands, the tray and the watcher thread.
 pub struct AppState {
     pub store: Mutex<Store>,
     pub secrets: Box<dyn SecretStore + Send + Sync>,
     pub flags: Arc<WatcherFlags>,
+    pub settings: RwLock<Settings>,
+    /// Where `settings.json` lives (the app data dir).
+    pub data_dir: PathBuf,
 }
 
 impl AppState {
@@ -26,6 +37,21 @@ impl AppState {
         self.store
             .lock()
             .map_err(|_| "history database is unavailable; restart Khapun".to_string())
+    }
+
+    /// A copy of the current settings (a poisoned lock still holds valid data).
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Persist `next`, then make it the current settings.
+    fn save_settings(&self, next: Settings) -> Result<(), String> {
+        settings::save(&self.data_dir, &next).map_err(|err| err.to_string())?;
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
     }
 }
 
@@ -137,6 +163,21 @@ impl Keystrokes for MainThreadKeystrokes {
             .map_err(|_| PasteError::Keystrokes)?;
         rx.recv().map_err(|_| PasteError::Keystrokes)?
     }
+}
+
+/// Delete every non-favorite entry (and the keychain items of secret ones).
+fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(), String> {
+    let all = ListQuery {
+        filter: String::new(),
+        favorites_only: false,
+    };
+    for entry in store.list(&all).map_err(to_ipc)? {
+        if !entry.is_favorite && entry.is_secret {
+            delete_with_secret(store, secrets, entry.id)?;
+        }
+    }
+    store.evict(0).map_err(to_ipc)?;
+    Ok(())
 }
 
 /// Hide every visible window and return the labels of those hidden.
@@ -254,11 +295,17 @@ pub fn reveal_secret(state: State<'_, AppState>, id: i64) -> Result<String, Stri
 #[tauri::command(async)]
 pub fn paste_entries(
     app: AppHandle,
-    state: State<'_, AppState>,
     ids: Vec<i64>,
     separator: Separator,
 ) -> Result<PasteOutcome, String> {
-    let text = joined_text(&*state.store()?, state.secrets.as_ref(), &ids, separator)?;
+    paste_ids(&app, &ids, separator)
+}
+
+/// The paste path shared by `paste_entries` and "Paste last entry". Must not
+/// run on the main thread: it waits for the main thread to send the keys.
+fn paste_ids(app: &AppHandle, ids: &[i64], separator: Separator) -> Result<PasteOutcome, String> {
+    let state = app.state::<AppState>();
+    let text = joined_text(&*state.store()?, state.secrets.as_ref(), ids, separator)?;
 
     // Our own clipboard write must not come back as a new history entry.
     state.flags.expect_own_write(&text);
@@ -269,7 +316,7 @@ pub fn paste_entries(
                 &text,
                 &mut clipboard,
                 &mut MainThreadKeystrokes(app.clone()),
-                || hidden.set(hide_windows(&app)),
+                || hidden.set(hide_windows(app)),
             )
         })
         .map_err(|err| {
@@ -285,18 +332,18 @@ pub fn paste_entries(
         #[cfg(target_os = "macos")]
         let _ = app.show();
         for label in hidden {
-            show_window(&app, label);
+            show_window(app, label);
         }
     }
 
     if outcome == PasteOutcome::Pasted {
         {
             let mut store = state.store()?;
-            for &id in &ids {
+            for &id in ids {
                 store.touch(id).map_err(to_ipc)?;
             }
         }
-        notify_changed(&app);
+        notify_changed(app);
     }
     Ok(outcome)
 }
@@ -317,6 +364,163 @@ pub fn copy_entries(
 #[tauri::command]
 pub fn open_accessibility_settings() {
     paste::open_accessibility_settings();
+}
+
+/// Paste History entry 1 into the frontmost app without showing a window.
+/// `None` when History is empty.
+pub fn paste_last_entry(app: &AppHandle) -> Result<Option<PasteOutcome>, String> {
+    let state = app.state::<AppState>();
+    let all = ListQuery {
+        filter: String::new(),
+        favorites_only: false,
+    };
+    let first = state
+        .store()?
+        .list(&all)
+        .map_err(to_ipc)?
+        .first()
+        .map(|e| e.id);
+    let Some(id) = first else {
+        return Ok(None);
+    };
+    paste_ids(app, &[id], state.settings().default_separator).map(Some)
+}
+
+#[tauri::command(async)]
+pub fn paste_last(app: AppHandle) -> Result<(), String> {
+    paste_last_entry(&app).map(|_| ())
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings()
+}
+
+/// Validate, register the new hotkeys (the old ones stay if that fails),
+/// persist, then apply the rest. Returns the normalized settings. Async so
+/// hotkey registration can wait on the main thread without blocking it.
+#[tauri::command(async)]
+pub fn set_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    let next = settings::validate(settings).map_err(|err| err.to_string())?;
+    let previous = state.settings();
+
+    let hotkeys_changed = settings::hotkey_fields(&next) != settings::hotkey_fields(&previous);
+    if hotkeys_changed {
+        hotkeys::apply(&app, &next).map_err(|err| err.to_string())?;
+    }
+    if let Err(err) = state.save_settings(next.clone()) {
+        if hotkeys_changed {
+            let _ = hotkeys::apply(&app, &previous);
+        }
+        return Err(err);
+    }
+
+    if next.launch_at_login != previous.launch_at_login {
+        set_autostart(&app, next.launch_at_login)?;
+    }
+    if next.history_cap != previous.history_cap {
+        let evicted = state
+            .store()?
+            .evict(next.history_cap as usize)
+            .map_err(to_ipc)?;
+        if evicted > 0 {
+            notify_changed(&app);
+        }
+    }
+    // TODO(D1 wiring): retention eviction (store has no method yet).
+    // TODO(D1 wiring): encryption on/off (set_encryption, crypto.rs).
+    // TODO(D1 wiring): watcher config (honour_concealed, ignored_apps, ignored_as_secret).
+    Ok(next)
+}
+
+/// Turn launch at login on or off and keep the tray check in step.
+fn set_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    tray::set_launch_at_login(app, manager.is_enabled().unwrap_or(false));
+    result.map_err(|_| "could not change launch at login".to_string())
+}
+
+/// The tray toggled launch at login: remember it like a Settings change.
+pub fn launch_at_login_changed(app: &AppHandle, enabled: bool) {
+    let state = app.state::<AppState>();
+    let next = Settings {
+        launch_at_login: enabled,
+        ..state.settings()
+    };
+    let _ = state.save_settings(next);
+}
+
+#[tauri::command]
+pub fn permission_status(state: State<'_, AppState>) -> Vec<PermissionStatus> {
+    permissions::statuses(state.secrets.as_ref())
+}
+
+#[tauri::command]
+pub fn open_permission(kind: PermissionKind) {
+    permissions::open(kind);
+}
+
+#[tauri::command]
+pub fn complete_onboarding(state: State<'_, AppState>) -> Result<(), String> {
+    let next = Settings {
+        onboarded: true,
+        ..state.settings()
+    };
+    state.save_settings(next)
+}
+
+/// Delete every History entry except favorites.
+#[tauri::command]
+pub fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    clear_non_favorites(&mut *state.store()?, state.secrets.as_ref())?;
+    notify_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn security_stats() -> SecurityStats {
+    // TODO(D1 wiring): blocked count from the watcher, encrypted from the store.
+    SecurityStats {
+        blocked_copies: 0,
+        encrypted: false,
+    }
+}
+
+#[tauri::command]
+pub fn set_encryption(enabled: bool) -> Result<SecurityStats, String> {
+    // TODO(D1 wiring): re-encrypt or decrypt the history (crypto.rs, store.rs).
+    let _ = enabled;
+    Ok(security_stats())
+}
+
+pub fn window_label(label: WindowLabel) -> &'static str {
+    match label {
+        WindowLabel::History => HISTORY_WINDOW,
+        WindowLabel::Favorites => FAVORITES_WINDOW,
+        WindowLabel::Settings => SETTINGS_WINDOW,
+        WindowLabel::Welcome => WELCOME_WINDOW,
+    }
+}
+
+/// Show and focus a window (after a paste the app itself may be hidden).
+pub fn open(app: &AppHandle, label: WindowLabel) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    show_window(app, window_label(label));
+}
+
+#[tauri::command]
+pub fn open_window(app: AppHandle, label: WindowLabel) {
+    open(&app, label);
 }
 
 #[cfg(test)]
@@ -483,6 +687,21 @@ mod tests {
             watcher.poll_once(&mut Fixed("x".into()), &mut last),
             Some("x".into())
         );
+    }
+
+    #[test]
+    fn clear_non_favorites_keeps_favorites_and_drops_secret_items() {
+        let (mut store, secrets, secret) = setup("hunter2");
+        make_secret(&mut store, &secrets, secret).unwrap();
+        let plain = store.record("plain").unwrap().id;
+        let fav = store.record("keep me").unwrap().id;
+        store.toggle_favorite(fav).unwrap();
+
+        clear_non_favorites(&mut store, &secrets).unwrap();
+        assert!(store.get(secret).is_err());
+        assert!(store.get(plain).is_err());
+        assert!(store.get(fav).unwrap().is_favorite);
+        assert_eq!(secrets.get(&secret_key(secret)), Err(SecretError::NotFound));
     }
 
     #[test]
