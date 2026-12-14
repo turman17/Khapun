@@ -285,18 +285,34 @@ kbd .svg {
   letter-spacing: 1px;
 }
 
-.num {
+.tick {
   flex: none;
-  min-width: 24px;
-  text-align: right;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid transparent;
+  border-radius: 50%;
   color: var(--muted);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
 
-.num.badge {
+/* Hover: the number gives way to an empty circle to click. */
+.row:hover .tick:not(.on) {
+  border-color: var(--muted);
+  color: transparent;
+}
+
+.tick:not(.on):hover {
+  border-color: var(--accent) !important;
+}
+
+.tick.on {
   color: var(--accent);
-  font-size: 19px;
+  font-size: 22px;
   line-height: 1;
 }
 
@@ -472,6 +488,25 @@ kbd .svg {
 
 .spacer {
   flex: 1;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.status-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.status.live .status-text {
+  color: var(--fg);
 }
 
 .separator-indicator {

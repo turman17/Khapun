@@ -10,6 +10,7 @@
 //!   set_secret(id, secret: bool) -> Entry
 //!   reveal_secret(id) -> String
 //!   paste_entries(ids: Vec<i64>, separator: Separator) -> PasteOutcome
+//!   copy_entries(ids: Vec<i64>, separator: Separator)
 //!   set_paused(paused: bool)
 //!   open_accessibility_settings()
 //! Events (Rust -> UI):

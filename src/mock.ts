@@ -1,7 +1,7 @@
 // In-memory stand-in for the Rust core, used only by `bun run dev` in a plain
 // browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
 // makes paste report "copiedOnly". Not shared between the two pages.
-import type { Entry } from "./ipc";
+import type { Entry, Separator } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -67,6 +67,11 @@ export function mockApi(): Api {
   };
   const favorites = (): Entry[] =>
     entries.filter((e) => e.isFavorite).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const joined = (ids: number[], separator: Separator): string =>
+    joinTexts(
+      ids.map((id) => secrets.get(id) ?? find(id).content),
+      separator,
+    );
   const changed = (): void => listeners.forEach((h) => h());
   const copy = <T>(v: T): Promise<T> => Promise.resolve(structuredClone(v));
 
@@ -121,12 +126,14 @@ export function mockApi(): Api {
       return Promise.resolve(secrets.get(id) ?? "");
     },
     pasteEntries(ids, separator) {
-      const text = joinTexts(
-        ids.map((id) => secrets.get(id) ?? find(id).content),
-        separator,
-      );
+      const text = joined(ids, separator);
       console.info("[mock] paste", ids, JSON.stringify(text));
       return Promise.resolve(params.get("paste") === "copied" ? "copiedOnly" : "pasted");
+    },
+    copyEntries(ids, separator) {
+      const text = joined(ids, separator);
+      console.info("[mock] copy", ids, JSON.stringify(text));
+      return Promise.resolve();
     },
     onHistoryChanged(handler) {
       listeners.add(handler);
