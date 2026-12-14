@@ -36,6 +36,8 @@ pub enum StoreError {
     UnsupportedSchema(i64),
     #[error("could not read a timestamp from the history database")]
     Timestamp,
+    #[error("another favorite already has this text; remove it first")]
+    DuplicateFavorite,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -293,6 +295,38 @@ impl Store {
             params![content, content_hash(content), id],
             id,
         )?;
+        self.get(id)
+    }
+
+    /// Turn a secret entry back into a plain one holding `content`, in one
+    /// transaction. A plain duplicate of that text is merged away (deleted);
+    /// a favorite duplicate is an error and leaves the secret untouched.
+    pub fn restore_plain(&mut self, id: i64, content: &str) -> Result<Entry> {
+        let hash = content_hash(content);
+        let tx = self.conn.transaction()?;
+        let duplicate: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT id, is_favorite FROM entries WHERE content_hash = ?1 AND id != ?2",
+                params![hash, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match duplicate {
+            Some((_, true)) => return Err(StoreError::DuplicateFavorite),
+            Some((other, false)) => {
+                tx.execute("DELETE FROM entries WHERE id = ?1", [other])?;
+            }
+            None => {}
+        }
+        let updated = tx.execute(
+            "UPDATE entries SET content = ?1, content_hash = ?2, is_secret = 0, keychain_ref = NULL
+             WHERE id = ?3 AND is_secret = 1",
+            params![content, hash, id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        tx.commit()?;
         self.get(id)
     }
 

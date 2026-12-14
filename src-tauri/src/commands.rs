@@ -2,7 +2,7 @@
 //! Each one locks the store, does one thing, and tells every window to
 //! re-query when the list changed. Errors become user-explainable strings here.
 
-use std::sync::atomic::Ordering;
+use std::cell::Cell;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -12,7 +12,7 @@ use crate::paste::{self, ArboardClipboard, EnigoKeystrokes, Keystrokes, PasteErr
 use crate::secrets::{secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
 use crate::watcher::WatcherFlags;
-use crate::{tray, FAVORITES_WINDOW, HISTORY_WINDOW};
+use crate::{show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW};
 
 /// Managed app state shared by commands, the tray and the watcher thread.
 pub struct AppState {
@@ -80,22 +80,19 @@ fn make_plain(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<E
         .map_err(to_ipc)?
         .unwrap_or_else(|| secret_key(id));
     let content = secrets.get(&key).map_err(secret_to_ipc)?;
-    store.set_secret_ref(id, None).map_err(to_ipc)?;
-    let entry = store.set_content(id, &content).map_err(to_ipc)?;
-    match secrets.delete(&key) {
-        Ok(()) | Err(SecretError::NotFound) => Ok(entry),
-        Err(err) => Err(secret_to_ipc(err)),
-    }
+    let entry = store.restore_plain(id, &content).map_err(to_ipc)?;
+    // The entry is plain now; a leftover keychain item is harmless.
+    let _ = secrets.delete(&key);
+    Ok(entry)
 }
 
-/// Delete the row and, for a secret, its keychain item.
+/// Delete a secret's keychain item, then the row. The row goes even when the
+/// keychain refuses, so the UI never shows an entry the user removed.
 fn delete_with_secret(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<(), String> {
-    let key = store.keychain_ref(id).map_err(to_ipc)?;
-    store.delete(id).map_err(to_ipc)?;
-    match key.map(|k| secrets.delete(&k)) {
-        None | Some(Ok(())) | Some(Err(SecretError::NotFound)) => Ok(()),
-        Some(Err(err)) => Err(secret_to_ipc(err)),
+    if let Some(key) = store.keychain_ref(id).map_err(to_ipc)? {
+        let _ = secrets.delete(&key);
     }
+    store.delete(id).map_err(to_ipc)
 }
 
 /// Sends the paste shortcut from the main thread: macOS keyboard-layout
@@ -114,9 +111,14 @@ impl Keystrokes for MainThreadKeystrokes {
     }
 }
 
-fn hide_windows(app: &AppHandle) {
+/// Hide every visible window and return the labels of those hidden.
+fn hide_windows(app: &AppHandle) -> Vec<&'static str> {
+    let mut hidden = Vec::new();
     for label in [HISTORY_WINDOW, FAVORITES_WINDOW] {
         if let Some(window) = app.get_webview_window(label) {
+            if window.is_visible().unwrap_or(false) {
+                hidden.push(label);
+            }
             let _ = window.hide();
         }
     }
@@ -124,6 +126,7 @@ fn hide_windows(app: &AppHandle) {
     // Finder); hiding the app hands it back to the one we were opened over.
     #[cfg(target_os = "macos")]
     let _ = app.hide();
+    hidden
 }
 
 fn favorites_query() -> ListQuery {
@@ -236,23 +239,33 @@ pub fn paste_entries(
     let text = paste::join(&texts, separator);
 
     // Our own clipboard write must not come back as a new history entry.
-    state.flags.suppress_next.store(true, Ordering::SeqCst);
+    state.flags.expect_own_write(&text);
+    let hidden = Cell::new(Vec::new());
     let outcome = ArboardClipboard::new()
         .and_then(|mut clipboard| {
             paste::paste(
                 &text,
                 &mut clipboard,
                 &mut MainThreadKeystrokes(app.clone()),
-                || hide_windows(&app),
+                || hidden.set(hide_windows(&app)),
             )
         })
         .map_err(|err| {
-            // Nothing reached the clipboard, so there is nothing to suppress.
-            if matches!(err, PasteError::Clipboard) {
-                state.flags.suppress_next.store(false, Ordering::SeqCst);
-            }
+            // Nothing reached the clipboard, so there is nothing to skip.
+            state.flags.clear_own_write();
             err.to_string()
         })?;
+
+    // The shortcut failed after we hid: bring the windows back so the
+    // "copied, press Cmd+V" hint is visible.
+    let hidden = hidden.take();
+    if outcome == PasteOutcome::CopiedOnly && !hidden.is_empty() {
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
+        for label in hidden {
+            show_window(&app, label);
+        }
+    }
 
     if outcome == PasteOutcome::Pasted {
         {
@@ -314,6 +327,57 @@ mod tests {
         delete_with_secret(&mut store, &secrets, id).unwrap();
         assert!(store.get(id).is_err());
         assert_eq!(secrets.get(&secret_key(id)), Err(SecretError::NotFound));
+    }
+
+    #[test]
+    fn make_plain_merges_a_colliding_plain_row() {
+        let (mut store, secrets, id) = setup("hunter2");
+        make_secret(&mut store, &secrets, id).unwrap();
+        let copy = store.record("hunter2").unwrap();
+
+        let entry = make_plain(&mut store, &secrets, id).unwrap();
+        assert_eq!(entry.id, id);
+        assert!(!entry.is_secret);
+        assert_eq!(entry.content, "hunter2");
+        assert!(store.get(copy.id).is_err());
+        assert_eq!(secrets.get(&secret_key(id)), Err(SecretError::NotFound));
+    }
+
+    #[test]
+    fn make_plain_with_a_favorite_duplicate_keeps_the_secret() {
+        let (mut store, secrets, id) = setup("hunter2");
+        make_secret(&mut store, &secrets, id).unwrap();
+        let copy = store.record("hunter2").unwrap();
+        store.toggle_favorite(copy.id).unwrap();
+
+        assert!(make_plain(&mut store, &secrets, id).is_err());
+        let entry = store.get(id).unwrap();
+        assert!(entry.is_secret);
+        assert_eq!(entry_text(&store, &secrets, id).unwrap(), "hunter2");
+        assert!(store.get(copy.id).unwrap().is_favorite);
+    }
+
+    #[test]
+    fn delete_removes_the_row_even_if_the_keychain_refuses() {
+        let (mut store, _, id) = setup("hunter2");
+        make_secret(&mut store, &InMemorySecretStore::default(), id).unwrap();
+
+        delete_with_secret(&mut store, &BrokenSecretStore, id).unwrap();
+        assert!(store.get(id).is_err());
+    }
+
+    struct BrokenSecretStore;
+
+    impl SecretStore for BrokenSecretStore {
+        fn put(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            Err(SecretError::StorageUnavailable)
+        }
+        fn get(&self, _: &str) -> Result<String, SecretError> {
+            Err(SecretError::StorageUnavailable)
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Err(SecretError::StorageUnavailable)
+        }
     }
 
     #[test]
