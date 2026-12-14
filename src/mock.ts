@@ -6,7 +6,7 @@
 // every mock tab (localStorage + BroadcastChannel stand in for `settings-changed`);
 // a shortcut ending in X is reported as "Already in use".
 // `?locked=1` makes the history undecryptable until "Start a fresh history".
-import { DEFAULT_SETTINGS, HISTORY_LOCKED, type Entry, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
+import { DEFAULT_SETTINGS, HISTORY_LOCKED, type Entry, type MediaStats, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -22,6 +22,9 @@ const SAMPLES = [
 ];
 
 const SOURCES = ["Safari", "Terminal", "Visual Studio Code", null, "Slack"];
+
+// 1x1 transparent PNG, stand-in for a real screenshot/image file.
+const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 const RESET_KEY = "khapun.mock.reset";
 const SETTINGS_KEY = "khapun.mock.settings";
@@ -59,9 +62,43 @@ export function mockApi(): Api {
       position: null,
       isSecret: false,
       sourceApp: SOURCES[i % SOURCES.length] ?? null,
+      kind: "text",
+      mediaUrl: null,
+      width: null,
+      height: null,
     };
   });
   let nextPosition = 0;
+  // One of each non-text kind, so the UI has something to render for all of them.
+  const link = entries[0];
+  if (link) {
+    link.content = "https://github.com/turman17/khapun";
+    link.kind = "link";
+  }
+  const file = entries[10];
+  if (file) {
+    file.content = "/Users/dev/Downloads/report.pdf\n/Users/dev/Downloads/invoice.xlsx";
+    file.kind = "file";
+  }
+  const screenshot = entries[3];
+  if (screenshot) {
+    screenshot.content = "";
+    screenshot.kind = "image";
+    screenshot.mediaUrl = TINY_PNG;
+    screenshot.width = 1280;
+    screenshot.height = 800;
+    screenshot.label = "Screenshot 2026-12-14 22:30";
+    screenshot.sourceApp = "Screenshot";
+  }
+  const image = entries[13];
+  if (image) {
+    image.content = "";
+    image.kind = "image";
+    image.mediaUrl = TINY_PNG;
+    image.width = 1280;
+    image.height = 720;
+    image.label = "Image 1280×720";
+  }
   const favorite = (index: number, label: string | null): void => {
     const e = entries[index];
     if (!e) return;
@@ -266,6 +303,8 @@ export function mockSettingsApi(): SettingsApi {
       return copy({ ...stats, locked: mockLocked() });
     },
     pasteLast: () => log("paste last"),
+    mediaStats: () => copy<MediaStats>({ bytes: 2_458_112, images: 2 }),
+    clearImages: () => log("clear images"),
     openWindow(label) {
       location.href = label === "history" ? "/index.html" : `/${label}.html`;
       return Promise.resolve();

@@ -26,6 +26,10 @@
 //!   set_encryption(enabled: bool) -> SecurityStats
 //!   paste_last()                                   (pastes entry 1, no window)
 //!   open_window(label: WindowLabel)
+//!   open_entry(id)                                 (link: default browser; file: open)
+//!   reveal_entry(id)                                (file/image: show in Finder/Explorer)
+//!   media_stats() -> MediaStats
+//!   clear_images()                                  (deletes every image entry's file)
 //! Errors: `list_entries` and `security_stats` fail with exactly
 //! [`HISTORY_LOCKED`] while encrypted rows cannot be read (key missing or
 //! wrong); `reset_history` is the way out.
@@ -65,6 +69,37 @@ pub struct Entry {
     /// Name of the app the text was copied from, when known.
     #[serde(default)]
     pub source_app: Option<String>,
+    /// Defaults to `Text` for rows recorded before this field existed.
+    #[serde(default)]
+    pub kind: EntryKind,
+    /// Asset-protocol URL for an image entry's PNG file; `None` otherwise.
+    #[serde(default)]
+    pub media_url: Option<String>,
+    /// Pixel width of an image entry; `None` otherwise.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Pixel height of an image entry; `None` otherwise.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// What an entry holds: plain text, a single-URL link, a file list, or an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    #[default]
+    Text,
+    Link,
+    File,
+    Image,
+}
+
+/// `media_stats()`: the media directory's footprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStats {
+    pub bytes: u64,
+    pub images: u64,
 }
 
 /// How selected entries are joined before pasting.
@@ -218,6 +253,10 @@ mod tests {
             position: None,
             is_secret: false,
             source_app: None,
+            kind: EntryKind::Text,
+            media_url: None,
+            width: None,
+            height: None,
         };
         assert_eq!(
             serde_json::to_value(&entry).unwrap(),
@@ -231,6 +270,10 @@ mod tests {
                 "position": null,
                 "isSecret": false,
                 "sourceApp": null,
+                "kind": "text",
+                "mediaUrl": null,
+                "width": null,
+                "height": null,
             })
         );
     }
@@ -334,6 +377,47 @@ mod tests {
             })
             .unwrap(),
             json!({ "blockedCopies": 3, "encrypted": true, "locked": false })
+        );
+    }
+
+    #[test]
+    fn entry_kind_matches_ts_string_union_and_defaults_to_text() {
+        let kinds: Vec<EntryKind> =
+            serde_json::from_value(json!(["text", "link", "file", "image"])).unwrap();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::Text,
+                EntryKind::Link,
+                EntryKind::File,
+                EntryKind::Image
+            ]
+        );
+        assert_eq!(EntryKind::default(), EntryKind::Text);
+        let entry: Entry = serde_json::from_value(json!({
+            "id": 1,
+            "content": "hi",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUsedAt": "2026-01-01T00:00:00Z",
+            "isFavorite": false,
+            "label": null,
+            "position": null,
+            "isSecret": false,
+        }))
+        .unwrap();
+        assert_eq!(entry.kind, EntryKind::Text);
+        assert_eq!(entry.media_url, None);
+    }
+
+    #[test]
+    fn media_stats_serializes_camel_case() {
+        assert_eq!(
+            serde_json::to_value(MediaStats {
+                bytes: 42,
+                images: 3
+            })
+            .unwrap(),
+            json!({ "bytes": 42, "images": 3 })
         );
     }
 }

@@ -27,6 +27,10 @@
 //   set_encryption(enabled: boolean) -> SecurityStats
 //   paste_last()                                   (pastes entry 1, no window)
 //   open_window(label: WindowLabel)
+//   open_entry(id)                                 (link: default browser; file: open)
+//   reveal_entry(id)                                (file/image: show in Finder/Explorer)
+//   media_stats() -> MediaStats
+//   clear_images()                                  (deletes every image entry's file)
 // Errors: list_entries and security_stats reject with exactly HISTORY_LOCKED
 // while encrypted rows cannot be read (key missing or wrong); reset_history
 // is the way out. set_settings never changes encryptHistory (the saved value
@@ -54,6 +58,23 @@ export interface Entry {
   isSecret: boolean;
   /** Name of the app the text was copied from, when known. */
   sourceApp: string | null;
+  /** Defaults to "text" for rows recorded before this field existed. */
+  kind: EntryKind;
+  /** Asset-protocol URL for an image entry's PNG file; null otherwise. */
+  mediaUrl: string | null;
+  /** Pixel width of an image entry; null otherwise. */
+  width: number | null;
+  /** Pixel height of an image entry; null otherwise. */
+  height: number | null;
+}
+
+export const ENTRY_KINDS = ["text", "link", "file", "image"] as const;
+export type EntryKind = (typeof ENTRY_KINDS)[number];
+
+/** `media_stats()`: the media directory's footprint. */
+export interface MediaStats {
+  bytes: number;
+  images: number;
 }
 
 export const SEPARATORS = ["newline", "blankLine", "space", "none"] as const;
@@ -238,6 +259,25 @@ export function openWindow(label: WindowLabel): Promise<void> {
   return invoke("open_window", { label });
 }
 
+/** Link entry: opens in the default browser. File entry: opens with the OS default app. */
+export function openEntry(id: number): Promise<void> {
+  return invoke("open_entry", { id });
+}
+
+/** File or image entry: shows it in Finder/Explorer. */
+export function revealEntry(id: number): Promise<void> {
+  return invoke("reveal_entry", { id });
+}
+
+export function mediaStats(): Promise<MediaStats> {
+  return invoke("media_stats");
+}
+
+/** Deletes every image entry and its PNG file. */
+export function clearImages(): Promise<void> {
+  return invoke("clear_images");
+}
+
 /** Tauri rejects with the bare string, the mock with an Error. */
 export function isHistoryLocked(error: unknown): boolean {
   return (error instanceof Error ? error.message : String(error)) === HISTORY_LOCKED;
@@ -276,6 +316,8 @@ export interface SettingsApi {
   pasteLast: typeof pasteLast;
   openWindow: typeof openWindow;
   appVersion: typeof appVersion;
+  mediaStats: typeof mediaStats;
+  clearImages: typeof clearImages;
 }
 
 export const settingsApi: SettingsApi = {
@@ -292,4 +334,6 @@ export const settingsApi: SettingsApi = {
   pasteLast,
   openWindow,
   appVersion,
+  mediaStats,
+  clearImages,
 };

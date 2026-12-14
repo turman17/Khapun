@@ -1,12 +1,14 @@
 //! Khapun core: tray, windows, global hotkeys and the IPC surface.
 //! The WebView UI (`src/`) is a thin list view; everything stateful lives here.
 
+pub mod classify;
 pub mod clipboard_meta;
 pub mod commands;
 pub mod crypto;
 pub mod frontmost;
 pub mod hotkeys;
 pub mod ipc;
+pub mod media;
 pub mod paste;
 pub mod permissions;
 pub mod secrets;

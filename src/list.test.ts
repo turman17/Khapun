@@ -12,6 +12,10 @@ const entry = (over: Partial<Entry>): Entry => ({
   position: 0,
   isSecret: false,
   sourceApp: null,
+  kind: "text",
+  mediaUrl: null,
+  width: null,
+  height: null,
   ...over,
 });
 

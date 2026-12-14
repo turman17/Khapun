@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use time::{format_description::FormatItem, macros::format_description, OffsetDateTime};
 
 use crate::crypto::{Cipher, CryptoError};
-use crate::ipc::{Entry, ListQuery, MoveDirection};
+use crate::ipc::{Entry, EntryKind, ListQuery, MoveDirection};
 
 /// Default number of entries shown in (and kept by) History.
 pub const HISTORY_CAP: usize = 500;
@@ -738,6 +738,12 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<RawEntry> {
             position: row.get(6)?,
             is_secret: row.get(7)?,
             source_app: row.get(8)?,
+            // Media kinds are stored starting with A1 (store schema v4); until
+            // then every row is plain text with no media file.
+            kind: EntryKind::Text,
+            media_url: None,
+            width: None,
+            height: None,
         },
         enc: row.get(9)?,
     })
