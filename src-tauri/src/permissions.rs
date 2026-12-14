@@ -3,6 +3,7 @@
 //! history key). Polled by the UI every few seconds, so every check is cheap:
 //! the keychain probe writes an item, so its result is cached for a minute.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,9 @@ const PROBE_TTL: Duration = Duration::from_secs(60);
 type ProbeCache = Mutex<Option<(Instant, PermissionStatus)>>;
 
 static KEYCHAIN_PROBE: ProbeCache = Mutex::new(None);
+
+/// Set once the Accessibility prompt has been shown in this launch.
+static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 const KEYCHAIN_NAME: &str = "macOS Keychain";
@@ -43,6 +47,44 @@ pub fn open(kind: PermissionKind) {
         PermissionKind::Keychain => {}
     }
 }
+
+/// Ask macOS to show its "allow Khapun to control this computer" dialog, the
+/// first time per launch. Elsewhere there is nothing to ask for.
+pub fn prompt_accessibility_once() {
+    if first_time(&ACCESSIBILITY_PROMPTED) {
+        prompt_accessibility();
+    }
+}
+
+/// True on the first call for `flag`, false afterwards.
+fn first_time(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
+
+#[cfg(target_os = "macos")]
+fn prompt_accessibility() {
+    use std::ffi::c_void;
+
+    use objc2_foundation::{NSDictionary, NSNumber, NSString};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const NSString;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+    // SAFETY: the key is a constant CFString from ApplicationServices
+    // (toll-free bridged to NSString); NSDictionary is bridged to the
+    // CFDictionary the call expects and outlives it.
+    unsafe {
+        let key = &*kAXTrustedCheckOptionPrompt;
+        let yes = NSNumber::numberWithBool(true);
+        let options = NSDictionary::from_slices(&[key], &[&*yes]);
+        AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&options).cast());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prompt_accessibility() {}
 
 /// Drop the cached keychain probe so the next poll shows a fresh answer.
 pub fn forget_keychain_probe() {
@@ -214,6 +256,14 @@ mod tests {
         let s = cached_keychain(&cache, &secrets, start + PROBE_TTL);
         assert_eq!(puts(), 2);
         assert_eq!(s.state, PermissionState::Granted);
+    }
+
+    #[test]
+    fn accessibility_prompt_is_asked_once() {
+        let flag = AtomicBool::new(false);
+        assert!(first_time(&flag));
+        assert!(!first_time(&flag));
+        assert!(!first_time(&flag));
     }
 
     #[test]

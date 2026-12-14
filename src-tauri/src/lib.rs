@@ -8,6 +8,8 @@ pub mod crypto;
 pub mod frontmost;
 pub mod hotkeys;
 pub mod ipc;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod media;
 pub mod paste;
 pub mod permissions;
@@ -43,9 +45,28 @@ pub const WELCOME_WINDOW: &str = "welcome";
 
 pub(crate) fn show_window(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
+        center_on_cursor_monitor(app, &window);
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// Centre `window` in the work area of the monitor under the mouse cursor,
+/// so it opens on the display the user is looking at.
+fn center_on_cursor_monitor(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let Ok(cursor) = app.cursor_position() else {
+        return;
+    };
+    let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    let area = monitor.work_area();
+    let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
+    let y = area.position.y + (area.size.height as i32 - size.height as i32) / 2;
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
 /// Hide the window when it is the active one, otherwise bring it up.
@@ -192,6 +213,9 @@ pub fn run() {
                 settings: RwLock::new(settings.clone()),
                 data_dir,
             });
+            // Setup runs on the main thread, as AppKit requires.
+            #[cfg(target_os = "macos")]
+            macos::configure_windows(handle);
             tray::build(handle)?;
             start_watcher(handle, flags);
             start_retention(handle);
