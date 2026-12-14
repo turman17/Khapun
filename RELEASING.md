@@ -10,9 +10,11 @@ when a `v*` tag is pushed, plus the cask in the
 | Windows x64 | `Khapun_<v>_x64-setup.exe` (NSIS, per-user), `Khapun_<v>_x64_en-US.msi` |
 | Linux x64 | `Khapun_<v>_amd64.AppImage`, `Khapun_<v>_amd64.deb` |
 
-macOS builds are **ad-hoc signed, not notarized** (no secrets in CI). Users clear the quarantine
-flag once (`xattr -dr com.apple.quarantine /Applications/Khapun.app`); the README and the cask
-caveats say so. Windows installers are unsigned: SmartScreen shows "More info → Run anyway".
+macOS builds are signed with a stable "Apple Development" identity when the signing secrets are
+set (see Signing below), otherwise **ad-hoc signed, not notarized**. Either way users clear the
+quarantine flag once (`xattr -dr com.apple.quarantine /Applications/Khapun.app`); the README and
+the cask caveats say so. Windows installers are unsigned: SmartScreen shows "More info → Run
+anyway".
 
 ## Each release
 
@@ -58,6 +60,40 @@ every build, so after an update macOS may stop honoring the old grant: users rem
 System Settings > Privacy & Security > Accessibility and add it again (the README says so). A
 stable certificate (below) fixes this.
 
+## Signing
+
+Why: an "Apple Development" certificate is free (no paid Developer account) but still gives every
+build the same code signature, so the Accessibility grant survives updates instead of resetting
+each time (it cannot notarize — that needs a paid "Developer ID Application" certificate, see
+below).
+
+One-time setup:
+
+1. Create an "Apple Development" certificate if you don't have one: Xcode > Settings > Accounts >
+   Manage Certificates > "+" > Apple Development.
+2. Export it and set the repository secrets:
+   ```sh
+   scripts/export-signing-cert.sh --confirm
+   ```
+   This lists your Apple Development identities, exports the one you pick to a password-protected
+   `.p12`, and sets the `APPLE_CERTIFICATE_P12` (base64 of the `.p12`) and
+   `APPLE_CERTIFICATE_PASSWORD` repository secrets with `gh secret set`. Run it without
+   `--confirm` first to review the commands before they run.
+
+With both secrets set, `release.yml` imports the certificate into a temporary keychain on the
+macOS runners, signs with it, and deletes the keychain afterwards. Without them it falls back to
+the ad-hoc path unchanged.
+
+To tell a signed build from an ad-hoc one:
+```sh
+codesign -dv /Applications/Khapun.app
+```
+Ad-hoc shows `Signature=adhoc`; a real identity shows `Authority=Apple Development: ...`.
+
+The Accessibility grant is lost once when switching from ad-hoc to signed (or between different
+signing identities) — users re-grant it after that one update. Later updates with the same
+identity keep the grant.
+
 ## Enabling real signing later
 
 ### macOS (Developer ID, notarized)
@@ -67,16 +103,17 @@ variables > Actions):
 
 | Secret | Value |
 |---|---|
-| `APPLE_CERTIFICATE` | `base64 -i DeveloperID.p12` of the *Developer ID Application* certificate + key |
+| `APPLE_CERTIFICATE_P12` | `base64 -i DeveloperID.p12` of the *Developer ID Application* certificate + key |
 | `APPLE_CERTIFICATE_PASSWORD` | the `.p12` export password |
-| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: Name (TEAMID)` |
 | `APPLE_ID` | Apple ID email used for notarization |
 | `APPLE_PASSWORD` | an app-specific password for that Apple ID |
 | `APPLE_TEAM_ID` | the 10-character team ID |
-| `KEYCHAIN_PASSWORD` | any random string (temporary CI keychain) |
 
-Then in `release.yml` uncomment the "Import the Apple signing certificate" step and the
-`APPLE_*` env lines, and delete the ad-hoc `APPLE_SIGNING_IDENTITY` line above them. tauri-action
+This reuses the `APPLE_CERTIFICATE_P12` / `APPLE_CERTIFICATE_PASSWORD` secrets and the "Import the
+Apple Development signing certificate" step from above (it imports whatever `.p12` it is given);
+change that step's `awk` filter from `Apple Development` to `Developer ID Application`, uncomment
+the `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID` env lines on the tauri-action step, and
+`scripts/export-signing-cert.sh` to export the Developer ID identity instead. tauri-action then
 signs, notarizes and staples. Afterwards drop the `xattr` lines from the README and the cask.
 Changing the identity makes macOS treat the app as new once; users grant Accessibility again.
 
