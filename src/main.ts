@@ -9,7 +9,8 @@ const api = await loadApi();
 const view = mountList({
   api,
   root,
-  emptyText: "Nothing copied yet",
+  placeholder: "Search history",
+  empty: { icon: "clipboard", title: "Nothing copied yet", hint: "Copy something and it shows up here." },
   load: (filter) => api.listEntries({ filter, favoritesOnly: false }),
   actions: (entry) => [
     {

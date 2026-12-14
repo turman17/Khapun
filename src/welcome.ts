@@ -124,8 +124,10 @@ next.type = "button";
 const stepError = el("div", "field-error");
 stepError.hidden = true;
 
+const column = el("div", "welcome-column");
+column.append(title, body);
 const content = el("div", "welcome-content");
-content.append(title, body);
+content.append(column);
 const footer = el("footer", "welcome-footer");
 const buttons = el("div", "welcome-buttons");
 buttons.append(back, next);

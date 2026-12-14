@@ -1,5 +1,6 @@
 // "History can't be unlocked": shown when the encryption key is gone from the
 // keychain. Used by History, Favorites and Settings › Security. DOM only.
+import { svg } from "./icons";
 
 export const LOCKED_TITLE = "History can't be unlocked";
 export const LOCKED_TEXT = "The encryption key is missing from your keychain, so the saved history can't be read.";
@@ -71,6 +72,8 @@ export function lockedPanel(opts: LockedOptions): HTMLElement {
       });
   });
 
-  panel.append(make("h2", "locked-title", LOCKED_TITLE), make("p", "locked-text", LOCKED_TEXT), actions, confirm, error);
+  const icon = make("span", "locked-icon");
+  icon.innerHTML = svg("lock");
+  panel.append(icon, make("h2", "locked-title", LOCKED_TITLE), make("p", "locked-text", LOCKED_TEXT), actions, confirm, error);
   return panel;
 }

@@ -2,6 +2,8 @@
 
 Reference: `reference-raycast-clipboard.png` (Raycast clipboard history on macOS). Match its layout and feel, not its branding.
 
+Sizes, type and colours are superseded by `design-system.md` (window 760x480, min 640x400; 44px bars; 36px rows; 13px text). Shots: `shots/`.
+
 ## Layout (both windows, same shell)
 - Window: 880x540 (min 720x420), frameless, rounded 12px corners, translucent background with system vibrancy on macOS (`windowEffects` popover/hudWindow in tauri.conf.json, `transparent: true`), plain dark/light surface elsewhere. Resizable; size persisted.
 - Top bar (56px): back chevron (hidden in History, in Favorites it goes to History), large filter input "Type to filter entries..." (22px, no border), right side a dropdown "All Types" placeholder (disabled for now, text only) and nothing else.
@@ -14,4 +16,4 @@ Reference: `reference-raycast-clipboard.png` (Raycast clipboard history on macOS
 All keyboard behaviour from the spec stays: Shift+digits, Shift+click range, Cmd/Ctrl+A, Enter, Esc. Arrow keys move the highlight and update the right pane. Cmd/Ctrl+K opens Actions. Typing in the filter never steals Shift+digit selection.
 
 ## Visual tokens
-System font (SF on macOS, Segoe on Windows, system-ui on Linux), 15px base, 17px list rows, 22px filter. Light and dark via prefers-color-scheme. No emoji icons: inline SVG (document, lock, star, chevron, list).
+See `design-system.md`; tokens live in `src/styles.css`.

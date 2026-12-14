@@ -119,7 +119,7 @@ function recorder(key: HotkeyKey, hint: string, optional: boolean): HTMLElement 
 
   let clear: HTMLButtonElement | null = null;
   if (optional) {
-    clear = el("button", "button small", "Clear");
+    clear = el("button", "button", "Clear");
     clear.type = "button";
     clear.addEventListener("click", () => commit(null));
     controls.append(clear);
@@ -379,7 +379,7 @@ function ignoredAppsRow(): HTMLElement {
   input.type = "text";
   input.placeholder = "App name";
   input.setAttribute("aria-label", "App to ignore");
-  const add = el("button", "button small", "Add");
+  const add = el("button", "button", "Add");
   add.type = "button";
   const adder = el("div", "chip-adder");
   adder.append(input, add);
@@ -502,7 +502,7 @@ function aboutPage(): HTMLElement {
     .then((v) => (version.textContent = `Version ${v}`))
     .catch((e: unknown) => console.error("Could not read the version", e));
   page.append(
-    el("h2", "about-name", "Khapun"),
+    el("h2", "section-heading", "Khapun"),
     version,
     el("p", "", "Copy many snippets, pick several by number, paste them all at once. Named after хапун, the Ukrainian grabber spirit."),
     el("p", "field-hint", "Licensed under GPL-3.0. No network, no telemetry."),
