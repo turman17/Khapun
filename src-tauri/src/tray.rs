@@ -32,6 +32,18 @@ fn dim(rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// The tray icon bitmap: a monochrome template on macOS (adapts to light/dark
+/// menu bars), the colour app icon elsewhere (template icons are macOS only).
+#[cfg(target_os = "macos")]
+fn tray_icon() -> Image<'static> {
+    tauri::include_image!("icons/tray.png")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tray_icon() -> Image<'static> {
+    tauri::include_image!("icons/32x32.png")
+}
+
 /// Pause or resume capture and reflect it in the tray (icon, tooltip, title, check).
 pub fn set_paused(app: &AppHandle, paused: bool) {
     app.state::<AppState>()
@@ -49,7 +61,7 @@ pub fn set_paused(app: &AppHandle, paused: bool) {
         };
         if let Some(icons) = app.try_state::<TrayIcons>() {
             let icon = if paused { &icons.paused } else { &icons.normal };
-            let _ = tray.set_icon(Some(icon.clone()));
+            let _ = tray.set_icon_templated(Some(icon.clone()));
         }
         let _ = tray.set_tooltip(Some(tooltip));
         let _ = tray.set_title(title);
@@ -92,18 +104,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     )?;
     app.manage(PauseItem(pause.clone()));
 
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .expect("bundle.icon is set in tauri.conf.json");
+    let icon = tray_icon();
     let paused_icon = Image::new_owned(dim(icon.rgba()), icon.width(), icon.height());
     app.manage(TrayIcons {
-        normal: icon.clone().to_owned(),
+        normal: icon.clone(),
         paused: paused_icon,
     });
 
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
+        .icon_templated(icon)
         .tooltip("Khapun")
         .menu(&menu)
         .show_menu_on_left_click(true)
