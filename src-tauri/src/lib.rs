@@ -135,6 +135,8 @@ fn register_hotkeys(app: &AppHandle, settings: Settings) -> Settings {
 /// alone (its prompt belongs to the Permissions step) unless rows are
 /// already encrypted. A refused key leaves new History unencrypted (the
 /// setting stays on); a missing or wrong key for encrypted rows locks it.
+/// A file written by a newer Khapun opens in the `Newer` state instead of
+/// failing; nothing else is read from or written to it.
 fn open_store(
     dir: &Path,
     settings: &Settings,
@@ -145,6 +147,11 @@ fn open_store(
     store.set_media_dir(dir.join("media"));
     std::fs::create_dir_all(dir.join("media"))?;
     store.set_cap(settings.history_cap as usize);
+    if store.newer() {
+        // The file's structure is unknown; nothing else touches it until
+        // `reset_history` recreates it at the current schema.
+        return Ok(store);
+    }
     if settings.onboarded || store.has_encrypted_rows()? {
         // Also encrypts rows from before encryption existed, or decrypts
         // rows left from when it was on.
@@ -246,6 +253,7 @@ pub fn run() {
             flags.update_config(commands::watcher_config(&settings));
             let secrets = secrets::KeyringStore;
             let store = open_store(&data_dir, &settings, &secrets)?;
+            let newer = store.newer();
             let settings = register_hotkeys(handle, settings);
             app.manage(AppState {
                 store: Mutex::new(store),
@@ -260,7 +268,11 @@ pub fn run() {
             tray::build(handle)?;
             start_watcher(handle, flags);
             start_retention(handle);
-            if !settings.onboarded {
+            if newer {
+                // Nothing works until the user resets; show History so they
+                // see the panel explaining why instead of an empty tray app.
+                commands::open(handle, WindowLabel::History);
+            } else if !settings.onboarded {
                 commands::open(handle, WindowLabel::Welcome);
             }
             Ok(())

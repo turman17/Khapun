@@ -11,8 +11,8 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { svg, type IconName } from "./icons";
 import * as ipc from "./ipc";
-import { lockedPanel } from "./locked";
-import { SEPARATORS, isHistoryLocked, type Entry, type EntryKind, type Separator } from "./ipc";
+import { lockedPanel, type LockedKind } from "./locked";
+import { SEPARATORS, isHistoryLocked, isHistoryNewer, type Entry, type EntryKind, type Separator } from "./ipc";
 import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
 import { showToast } from "./toast";
@@ -599,17 +599,19 @@ export function mountList(cfg: ListConfig): ListView {
     selection.setVisible(loaded.map((e) => e.id));
   }
 
-  /** The list was replaced by the "can't be unlocked" panel. */
-  let locked = false;
+  /** The list was replaced by the "can't be unlocked" / "newer" panel, and which. */
+  let locked: LockedKind | null = null;
 
-  function showLocked(): void {
-    locked = true;
+  function showLocked(kind: LockedKind): void {
+    locked = kind;
     window.clearTimeout(copyTimer);
     selection.clear();
     menu.close();
     const panel = lockedPanel({
+      kind,
       reset: () => api.resetHistory().then(() => location.reload()),
-      tryAgain: () => api.openPermission("keychain").then(() => location.reload()),
+      // No key to retry for a newer-schema history.
+      tryAgain: kind === "locked" ? () => api.openPermission("keychain").then(() => location.reload()) : undefined,
       // Closing only hides the window; nothing else is called.
       quit: () => void api.hideWindow().catch((e: unknown) => reportError("Could not close", e)),
     });
@@ -629,7 +631,9 @@ export function mountList(cfg: ListConfig): ListView {
     } catch (error) {
       if (mine !== seq) return;
       if (isHistoryLocked(error)) {
-        if (!locked) showLocked();
+        if (!locked) showLocked("locked");
+      } else if (isHistoryNewer(error)) {
+        if (!locked) showLocked("newer");
       } else {
         reportError("Could not load entries", error);
       }

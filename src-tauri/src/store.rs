@@ -33,8 +33,6 @@ pub enum StoreError {
     Sql(#[from] rusqlite::Error),
     #[error("entry {0} no longer exists")]
     NotFound(i64),
-    #[error("history database was created by a newer Khapun (schema {0})")]
-    UnsupportedSchema(i64),
     #[error("could not read a timestamp from the history database")]
     Timestamp,
     #[error("another favorite already has this text; remove it first")]
@@ -45,6 +43,12 @@ pub enum StoreError {
     /// The text is `ipc::HISTORY_LOCKED`, part of the IPC contract.
     #[error("history-locked")]
     Locked,
+    /// The file was created by a newer Khapun (a higher schema version);
+    /// its structure is unknown, so rows cannot be read or written until
+    /// [`Store::reset`] recreates the file. The text is `ipc::HISTORY_NEWER`,
+    /// part of the IPC contract.
+    #[error("history-newer")]
+    Newer,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -136,6 +140,10 @@ pub struct Store {
     /// Set by [`Store::lock`]: rows cannot be read or written until
     /// [`Store::unlock`] or [`Store::reset`].
     locked: bool,
+    /// Set by [`Store::init`] when the file's schema is newer than this
+    /// Khapun understands: rows cannot be read or written until
+    /// [`Store::reset`] recreates the file at the current schema.
+    newer: bool,
     /// How many entries History shows (and the watcher keeps).
     cap: usize,
     /// Last timestamp handed out; new ones are strictly later so that
@@ -163,28 +171,26 @@ impl Store {
     }
 
     fn init(conn: Connection, cipher: Option<Cipher>) -> Result<Self> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS entries (
-                 id INTEGER PRIMARY KEY,
-                 content TEXT NOT NULL,
-                 content_hash TEXT NOT NULL UNIQUE,
-                 created_at TEXT NOT NULL,
-                 last_used_at TEXT NOT NULL,
-                 is_favorite INTEGER NOT NULL DEFAULT 0,
-                 label TEXT NULL,
-                 position INTEGER NULL,
-                 is_secret INTEGER NOT NULL DEFAULT 0,
-                 keychain_ref TEXT NULL,
-                 source_app TEXT NULL,
-                 enc INTEGER NOT NULL DEFAULT 0,
-                 kind TEXT NOT NULL DEFAULT 'text', media_path TEXT NULL,
-                 width INTEGER NULL, height INTEGER NULL
-             );
-             CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
-        )?;
+        create_schema_version_table(&conn)?;
         let version: Option<i64> =
             conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if version.is_some_and(|v| v > SCHEMA_VERSION) {
+            // The file's structure past this point is unknown (it may have
+            // renamed or dropped columns this build relies on), so nothing
+            // else is read from or written to `entries` -- not even the
+            // `CREATE TABLE IF NOT EXISTS` that assumes today's columns --
+            // until `reset` recreates it.
+            return Ok(Self {
+                conn,
+                cipher: None,
+                locked: false,
+                newer: true,
+                cap: HISTORY_CAP,
+                last_stamp: None,
+                media_dir: None,
+            });
+        }
+        create_entries_table(&conn)?;
         match version {
             None => {
                 conn.execute(
@@ -192,7 +198,6 @@ impl Store {
                     [SCHEMA_VERSION],
                 )?;
             }
-            Some(v) if v > SCHEMA_VERSION => return Err(StoreError::UnsupportedSchema(v)),
             Some(1) => {
                 conn.execute_batch(
                     "ALTER TABLE entries ADD COLUMN source_app TEXT NULL;
@@ -228,6 +233,7 @@ impl Store {
             conn,
             cipher,
             locked: false,
+            newer: false,
             cap: HISTORY_CAP,
             last_stamp,
             media_dir: None,
@@ -329,6 +335,11 @@ impl Store {
         self.locked
     }
 
+    /// Whether the file was created by a newer Khapun (see [`StoreError::Newer`]).
+    pub fn newer(&self) -> bool {
+        self.newer
+    }
+
     /// Stop reading and writing rows until [`Store::unlock`] or [`Store::reset`].
     pub fn lock(&mut self) {
         self.cipher = None;
@@ -389,15 +400,48 @@ impl Store {
     }
 
     /// Delete every row, favorites included, and continue unlocked and
-    /// unencrypted ("Start a fresh history").
+    /// unencrypted ("Start a fresh history"). From the `Newer` state the
+    /// file's structure is unknown, so instead of a `DELETE` built for the
+    /// current columns the table is dropped and recreated at the current
+    /// schema (see [`reset_newer`](Self::reset_newer)).
     pub fn reset(&mut self) -> Result<Evicted> {
+        if self.newer {
+            return self.reset_newer();
+        }
         let evicted = self.delete_where("1 = 1", &[])?;
         self.cipher = None;
         self.locked = false;
         Ok(evicted)
     }
 
+    /// Recover from the `Newer` state: drop and recreate `entries` at the
+    /// current schema and delete every file under the media directory (its
+    /// rows, if any, can no longer be matched up with them). Nothing is
+    /// recovered from the keychain: which rows were secret is unreadable.
+    fn reset_newer(&mut self) -> Result<Evicted> {
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS entries;
+             DROP TABLE IF EXISTS schema_version;",
+        )?;
+        create_schema(&self.conn)?;
+        self.conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [SCHEMA_VERSION],
+        )?;
+        if let Some(dir) = self.media_dir.clone() {
+            remove_media_files(&dir);
+        }
+        self.cipher = None;
+        self.locked = false;
+        self.newer = false;
+        self.last_stamp = None;
+        Ok(Evicted::default())
+    }
+
     fn ensure_unlocked(&self) -> Result<()> {
+        if self.newer {
+            return Err(StoreError::Newer);
+        }
         if self.locked {
             return Err(StoreError::Locked);
         }
@@ -510,6 +554,7 @@ impl Store {
     }
 
     pub fn get(&self, id: i64) -> Result<Entry> {
+        self.ensure_unlocked()?;
         let raw = self
             .conn
             .query_row(
@@ -918,6 +963,58 @@ impl Store {
         }
         self.last_stamp = Some(now);
         now.format(TIMESTAMP).map_err(|_| StoreError::Timestamp)
+    }
+}
+
+/// Create `schema_version` if it is not already there. Split from
+/// [`create_entries_table`] so `init` can read the schema version before
+/// touching `entries`, whose current-schema `CREATE TABLE` (a no-op when
+/// the table exists, but still parsed) must not run against a newer file.
+fn create_schema_version_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")
+}
+
+/// Create `entries` and its index if they are not already there.
+fn create_entries_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS entries (
+             id INTEGER PRIMARY KEY,
+             content TEXT NOT NULL,
+             content_hash TEXT NOT NULL UNIQUE,
+             created_at TEXT NOT NULL,
+             last_used_at TEXT NOT NULL,
+             is_favorite INTEGER NOT NULL DEFAULT 0,
+             label TEXT NULL,
+             position INTEGER NULL,
+             is_secret INTEGER NOT NULL DEFAULT 0,
+             keychain_ref TEXT NULL,
+             source_app TEXT NULL,
+             enc INTEGER NOT NULL DEFAULT 0,
+             kind TEXT NOT NULL DEFAULT 'text', media_path TEXT NULL,
+             width INTEGER NULL, height INTEGER NULL
+         );
+         CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
+    )
+}
+
+/// Rebuild both tables at the current schema, used by [`Store::reset_newer`]
+/// after dropping whatever a newer Khapun had left.
+fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    create_schema_version_table(conn)?;
+    create_entries_table(conn)
+}
+
+/// Best-effort delete of every regular file directly under `dir` (not
+/// recursive); used to clear stored images when the database itself is
+/// recreated and their rows can no longer be read.
+fn remove_media_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

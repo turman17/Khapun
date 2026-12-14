@@ -30,9 +30,11 @@
 //!   reveal_entry(id)                                (file/image: show in Finder/Explorer)
 //!   media_stats() -> MediaStats
 //!   clear_images()                                  (deletes every image entry's file)
-//! Errors: `list_entries` and `security_stats` fail with exactly
-//! [`HISTORY_LOCKED`] while encrypted rows cannot be read (key missing or
-//! wrong); `reset_history` is the way out.
+//! Errors: `list_entries`, `security_stats`, `copy_entries` and
+//! `paste_entries` fail with exactly [`HISTORY_LOCKED`] while encrypted rows
+//! cannot be read (key missing or wrong), or exactly [`HISTORY_NEWER`] while
+//! the file was written by a newer Khapun; `reset_history` is the way out of
+//! either.
 //! `set_settings` never changes `encrypt_history` (the saved value wins); only
 //! `set_encryption` does. Hotkey errors read "<field>: Already in use".
 //! Events (Rust -> UI):
@@ -50,6 +52,10 @@ pub const SETTINGS_CHANGED: &str = "settings-changed";
 
 /// Error text of commands that cannot read the encrypted history.
 pub const HISTORY_LOCKED: &str = "history-locked";
+
+/// Error text of commands that cannot read a history written by a newer
+/// Khapun (a higher schema version than this build understands).
+pub const HISTORY_NEWER: &str = "history-newer";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

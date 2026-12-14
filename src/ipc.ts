@@ -31,10 +31,12 @@
 //   reveal_entry(id)                                (file/image: show in Finder/Explorer)
 //   media_stats() -> MediaStats
 //   clear_images()                                  (deletes every image entry's file)
-// Errors: list_entries and security_stats reject with exactly HISTORY_LOCKED
-// while encrypted rows cannot be read (key missing or wrong); reset_history
-// is the way out. set_settings never changes encryptHistory (the saved value
-// wins); only set_encryption does. Hotkey errors read "<field>: Already in use".
+// Errors: list_entries, security_stats, copy_entries and paste_entries reject
+// with exactly HISTORY_LOCKED while encrypted rows cannot be read (key missing
+// or wrong), or exactly HISTORY_NEWER while the file was written by a newer
+// Khapun; reset_history is the way out of either. set_settings never changes
+// encryptHistory (the saved value wins); only set_encryption does. Hotkey
+// errors read "<field>: Already in use".
 // Events (Rust -> UI):
 //   history-changed (no payload): the list changed, call list_entries again.
 //   settings-changed (payload: Settings): after every successful set_settings,
@@ -162,6 +164,8 @@ export const HISTORY_CHANGED = "history-changed";
 export const SETTINGS_CHANGED = "settings-changed";
 /** Rejection text of list_entries and security_stats while history is locked. */
 export const HISTORY_LOCKED = "history-locked";
+/** Rejection text while the history file was written by a newer Khapun. */
+export const HISTORY_NEWER = "history-newer";
 
 export function listEntries(query: ListQuery): Promise<Entry[]> {
   return invoke("list_entries", { query });
@@ -281,6 +285,11 @@ export function clearImages(): Promise<void> {
 /** Tauri rejects with the bare string, the mock with an Error. */
 export function isHistoryLocked(error: unknown): boolean {
   return (error instanceof Error ? error.message : String(error)) === HISTORY_LOCKED;
+}
+
+/** Tauri rejects with the bare string, the mock with an Error. */
+export function isHistoryNewer(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)) === HISTORY_NEWER;
 }
 
 /** `locked` is new in SecurityStats; absent means an older core, so not locked. */

@@ -2,7 +2,7 @@
 // Every control saves on change; a backend error shows under the field and the
 // control reverts to the last accepted value. Saves from other windows arrive
 // as `settings-changed` and update the controls in place.
-import { DEFAULT_SETTINGS, SEPARATORS, isHistoryLocked, splitFieldError, statsLocked, type Separator, type Settings } from "./ipc";
+import { DEFAULT_SETTINGS, SEPARATORS, isHistoryLocked, isHistoryNewer, splitFieldError, statsLocked, type Separator, type Settings } from "./ipc";
 import { acceleratorFromKey, formatAccelerator } from "./hotkey";
 import {
   SettingsModel,
@@ -18,7 +18,7 @@ import {
   switchEl,
   type SettingsPatch,
 } from "./form";
-import { lockedPanel } from "./locked";
+import { lockedPanel, type LockedKind } from "./locked";
 import { showToast } from "./toast";
 
 const root = document.getElementById("app");
@@ -492,22 +492,27 @@ function ignoredAppsRow(): HTMLElement {
   return box;
 }
 
-/** The blocked counter, and the "can't be unlocked" panel while the key is missing. */
+/** The blocked counter, and the "can't be unlocked" / "newer" panel while the
+ * history can't be read. */
 function securityStatus(): { line: HTMLElement; locked: HTMLElement } {
   const line = el("p", "note");
   const locked = el("div", "group-box locked-box");
   locked.hidden = true;
-  const showLocked = (on: boolean): void => {
-    if (on && locked.childElementCount === 0) {
-      locked.append(
+  let shown: LockedKind | null = null;
+  const showLocked = (kind: LockedKind | null): void => {
+    if (kind && kind !== shown) {
+      locked.replaceChildren(
         lockedPanel({
+          kind,
           reset: () => api.resetHistory().then(refresh),
-          tryAgain: () => api.openPermission("keychain").then(refresh),
+          // No key to retry for a newer-schema history.
+          tryAgain: kind === "locked" ? () => api.openPermission("keychain").then(refresh) : undefined,
         }),
       );
     }
-    if (!on) locked.replaceChildren();
-    locked.hidden = !on;
+    if (!kind) locked.replaceChildren();
+    locked.hidden = !kind;
+    shown = kind;
   };
   const refresh = (): void => {
     api
@@ -515,12 +520,12 @@ function securityStatus(): { line: HTMLElement; locked: HTMLElement } {
       .then((stats) => {
         const n = stats.blockedCopies;
         line.textContent = `Blocked ${n} ${n === 1 ? "copy" : "copies"} from password managers.`;
-        showLocked(statsLocked(stats));
+        showLocked(statsLocked(stats) ? "locked" : null);
       })
       .catch((e: unknown) => {
-        const isLocked = isHistoryLocked(e);
-        line.textContent = isLocked ? "" : `Could not read the blocked count: ${errorText(e)}`;
-        showLocked(isLocked);
+        const kind: LockedKind | null = isHistoryLocked(e) ? "locked" : isHistoryNewer(e) ? "newer" : null;
+        line.textContent = kind ? "" : `Could not read the blocked count: ${errorText(e)}`;
+        showLocked(kind);
       });
   };
   onShow.set("security", refresh);

@@ -2,12 +2,14 @@ import { expect, test } from "bun:test";
 import {
   DEFAULT_SETTINGS,
   HISTORY_LOCKED,
+  HISTORY_NEWER,
   PERMISSION_KINDS,
   PERMISSION_STATES,
   SEPARATORS,
   SETTINGS_CHANGED,
   WINDOW_LABELS,
   isHistoryLocked,
+  isHistoryNewer,
   splitFieldError,
   statsLocked,
 } from "./ipc";
@@ -26,6 +28,7 @@ test("settings and permission unions match the Rust enums", () => {
 
 test("locked error and settings event match the Rust constants", () => {
   expect(HISTORY_LOCKED).toBe("history-locked");
+  expect(HISTORY_NEWER).toBe("history-newer");
   expect(SETTINGS_CHANGED).toBe("settings-changed");
 });
 
@@ -43,6 +46,12 @@ test("history-locked is recognised from Tauri strings and mock Errors", () => {
   expect(isHistoryLocked("history-locked")).toBe(true);
   expect(isHistoryLocked(new Error("history-locked"))).toBe(true);
   expect(isHistoryLocked("encrypted history value is invalid")).toBe(false);
+});
+
+test("history-newer is recognised from Tauri strings and mock Errors", () => {
+  expect(isHistoryNewer("history-newer")).toBe(true);
+  expect(isHistoryNewer(new Error("history-newer"))).toBe(true);
+  expect(isHistoryNewer("history-locked")).toBe(false);
 });
 
 test("stats without `locked` (older core) are not locked", () => {

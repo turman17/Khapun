@@ -940,6 +940,9 @@ pub fn reset_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
 /// as "off" even when the setting is on. "history-locked" while locked.
 fn stats(state: &AppState) -> Result<SecurityStats, String> {
     let store = state.store()?;
+    if store.newer() {
+        return Err(to_ipc(StoreError::Newer));
+    }
     if store.locked() {
         return Err(to_ipc(StoreError::Locked));
     }
@@ -1426,6 +1429,71 @@ mod tests {
         reset_store(&mut store, &BrokenSecretStore, true).unwrap();
         assert!(!store.locked());
         assert!(!store.encrypted());
+    }
+
+    /// A connection whose `schema_version` is past what this Khapun knows,
+    /// as if opened against a file from a newer release. `entries` is left
+    /// minimal (unlike the real columns) since the `Newer` state must never
+    /// query it.
+    fn newer_schema_connection() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL);
+             INSERT INTO schema_version (version) VALUES (999);
+             CREATE TABLE entries (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn opening_a_newer_schema_refuses_reads_and_writes_with_history_newer() {
+        let mut store = Store::from_connection(newer_schema_connection()).unwrap();
+        assert!(store.newer());
+        assert_eq!(
+            store.list(&favorites_query()).unwrap_err().to_string(),
+            crate::ipc::HISTORY_NEWER
+        );
+        assert_eq!(
+            store.get(1).unwrap_err().to_string(),
+            crate::ipc::HISTORY_NEWER
+        );
+        assert_eq!(
+            record_copy(
+                &mut store,
+                &InMemorySecretStore::default(),
+                copied("new", false),
+                None,
+                10
+            )
+            .unwrap_err(),
+            crate::ipc::HISTORY_NEWER
+        );
+    }
+
+    #[test]
+    fn security_stats_reports_history_newer() {
+        let store = Store::from_connection(newer_schema_connection()).unwrap();
+        let state = AppState {
+            store: Mutex::new(store),
+            secrets: Box::new(InMemorySecretStore::default()),
+            flags: Arc::new(WatcherFlags::default()),
+            settings: RwLock::new(Settings::default()),
+            data_dir: std::env::temp_dir(),
+        };
+        assert_eq!(stats(&state).unwrap_err(), crate::ipc::HISTORY_NEWER);
+    }
+
+    #[test]
+    fn reset_recovers_from_a_newer_schema() {
+        let mut store = Store::from_connection(newer_schema_connection()).unwrap();
+        reset_store(&mut store, &InMemorySecretStore::default(), false).unwrap();
+
+        assert!(!store.newer());
+        assert!(history(&store).is_empty());
+        let id = store.record("fresh").unwrap().id;
+        assert_eq!(history(&store)[0].content, "fresh");
+        assert_eq!(history(&store)[0].id, id);
     }
 
     #[test]
