@@ -38,9 +38,15 @@ pub fn statuses(secrets: &dyn SecretStore) -> Vec<PermissionStatus> {
 pub fn open(kind: PermissionKind) {
     match kind {
         PermissionKind::Accessibility => paste::open_accessibility_settings(),
-        // The keychain asks by itself when an item is first stored.
+        // The keychain asks by itself when the history key is stored
+        // (`commands::open_permission`).
         PermissionKind::Keychain => {}
     }
+}
+
+/// Drop the cached keychain probe so the next poll shows a fresh answer.
+pub fn forget_keychain_probe() {
+    *KEYCHAIN_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn status(kind: PermissionKind, state: PermissionState, detail: &str) -> PermissionStatus {

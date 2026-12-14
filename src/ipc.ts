@@ -3,7 +3,7 @@
 //
 // Commands (Rust `#[tauri::command]` in src-tauri/src/commands.rs, invoked by
 // the wrappers below):
-//   list_entries(query: ListQuery) -> Entry[]
+//   list_entries(query: ListQuery) -> Entry[]      (rejects "history-locked", see below)
 //   toggle_favorite(id) -> Entry
 //   set_label(id, label) -> Entry
 //   move_entry(id, direction: "up" | "down") -> Entry[]
@@ -17,15 +17,24 @@
 //   get_settings() -> Settings
 //   set_settings(settings: Settings) -> Settings   (validated, persisted, applied)
 //   permission_status() -> PermissionStatus[]
-//   open_permission(kind: PermissionKind)
+//   open_permission(kind: PermissionKind)          (keychain: reads or creates the
+//                                                   history key, then encrypts if on)
 //   complete_onboarding()
 //   clear_history()                                (favorites kept)
-//   security_stats() -> SecurityStats
+//   reset_history()                                (every row incl. favorites and their
+//                                                   keychain items; new key; unlocked)
+//   security_stats() -> SecurityStats              (rejects "history-locked", see below)
 //   set_encryption(enabled: boolean) -> SecurityStats
 //   paste_last()                                   (pastes entry 1, no window)
 //   open_window(label: WindowLabel)
+// Errors: list_entries and security_stats reject with exactly HISTORY_LOCKED
+// while encrypted rows cannot be read (key missing or wrong); reset_history
+// is the way out. set_settings never changes encryptHistory (the saved value
+// wins); only set_encryption does. Hotkey errors read "<field>: Already in use".
 // Events (Rust -> UI):
 //   history-changed (no payload): the list changed, call list_entries again.
+//   settings-changed (payload: Settings): after every successful set_settings,
+//   set_encryption, complete_onboarding and tray toggle.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -121,12 +130,17 @@ export interface SecurityStats {
   /** Copies dropped because of concealed flags or the ignore list. */
   blockedCopies: number;
   encrypted: boolean;
+  /** Encrypted rows cannot be read (key missing or wrong). */
+  locked: boolean;
 }
 
 export const WINDOW_LABELS = ["history", "favorites", "settings", "welcome"] as const;
 export type WindowLabel = (typeof WINDOW_LABELS)[number];
 
 export const HISTORY_CHANGED = "history-changed";
+export const SETTINGS_CHANGED = "settings-changed";
+/** Rejection text of list_entries and security_stats while history is locked. */
+export const HISTORY_LOCKED = "history-locked";
 
 export function listEntries(query: ListQuery): Promise<Entry[]> {
   return invoke("list_entries", { query });
@@ -199,6 +213,15 @@ export function clearHistory(): Promise<void> {
   return invoke("clear_history");
 }
 
+/** "Start a fresh history": deletes every entry, favorites included. */
+export function resetHistory(): Promise<void> {
+  return invoke("reset_history");
+}
+
+export function onSettingsChanged(handler: (settings: Settings) => void): Promise<UnlistenFn> {
+  return listen<Settings>(SETTINGS_CHANGED, (event) => handler(event.payload));
+}
+
 export function securityStats(): Promise<SecurityStats> {
   return invoke("security_stats");
 }
@@ -223,6 +246,8 @@ export interface SettingsApi {
   openPermission: typeof openPermission;
   completeOnboarding: typeof completeOnboarding;
   clearHistory: typeof clearHistory;
+  resetHistory: typeof resetHistory;
+  onSettingsChanged: typeof onSettingsChanged;
   securityStats: typeof securityStats;
   setEncryption: typeof setEncryption;
   pasteLast: typeof pasteLast;
@@ -236,6 +261,8 @@ export const settingsApi: SettingsApi = {
   openPermission,
   completeOnboarding,
   clearHistory,
+  resetHistory,
+  onSettingsChanged,
   securityStats,
   setEncryption,
   pasteLast,

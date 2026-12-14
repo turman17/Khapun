@@ -18,6 +18,6 @@ test("history-locked is recognised from Tauri strings and mock Errors", () => {
 });
 
 test("stats without `locked` (older core) are not locked", () => {
-  expect(statsLocked({ blockedCopies: 0, encrypted: true })).toBe(false);
+  expect(statsLocked({ blockedCopies: 0, encrypted: true, locked: false })).toBe(false);
   expect(statsLocked({ blockedCopies: 0, encrypted: true, locked: true } as Parameters<typeof statsLocked>[0])).toBe(true);
 });

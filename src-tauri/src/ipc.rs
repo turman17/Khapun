@@ -2,7 +2,7 @@
 //! Keep in sync with `src/ipc.ts` (same field names via `rename_all = "camelCase"`).
 //!
 //! Commands (`#[tauri::command]` in `commands.rs`, registered in `lib.rs`):
-//!   list_entries(query: ListQuery) -> Vec<Entry>
+//!   list_entries(query: ListQuery) -> Vec<Entry>  (Err "history-locked", see below)
 //!   toggle_favorite(id) -> Entry
 //!   set_label(id, label) -> Entry
 //!   move_entry(id, direction: MoveDirection) -> Vec<Entry>
@@ -16,20 +16,36 @@
 //!   get_settings() -> Settings
 //!   set_settings(settings: Settings) -> Settings   (validated, persisted, applied)
 //!   permission_status() -> Vec<PermissionStatus>
-//!   open_permission(kind: PermissionKind)
+//!   open_permission(kind: PermissionKind)          (keychain: reads or creates the
+//!                                                   history key, then encrypts if on)
 //!   complete_onboarding()
 //!   clear_history()                                (favorites kept)
-//!   security_stats() -> SecurityStats
+//!   reset_history()                                (every row incl. favorites and their
+//!                                                   keychain items; new key; unlocked)
+//!   security_stats() -> SecurityStats              (Err "history-locked", see below)
 //!   set_encryption(enabled: bool) -> SecurityStats
 //!   paste_last()                                   (pastes entry 1, no window)
 //!   open_window(label: WindowLabel)
+//! Errors: `list_entries` and `security_stats` fail with exactly
+//! [`HISTORY_LOCKED`] while encrypted rows cannot be read (key missing or
+//! wrong); `reset_history` is the way out.
+//! `set_settings` never changes `encrypt_history` (the saved value wins); only
+//! `set_encryption` does. Hotkey errors read "<field>: Already in use".
 //! Events (Rust -> UI):
 //!   `history-changed` (no payload): the list changed, the UI re-queries.
+//!   `settings-changed` (payload: Settings): after every successful
+//!   set_settings, set_encryption, complete_onboarding and tray toggle.
 
 use serde::{Deserialize, Serialize};
 
 /// Name of the event emitted whenever the history or favorites change.
 pub const HISTORY_CHANGED: &str = "history-changed";
+
+/// Name of the event emitted with the full `Settings` after they change.
+pub const SETTINGS_CHANGED: &str = "settings-changed";
+
+/// Error text of commands that cannot read the encrypted history.
+pub const HISTORY_LOCKED: &str = "history-locked";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +187,8 @@ pub struct SecurityStats {
     /// Copies dropped because of concealed flags or the ignore list.
     pub blocked_copies: u64,
     pub encrypted: bool,
+    /// Encrypted rows cannot be read (key missing or wrong).
+    pub locked: bool,
 }
 
 /// Windows that `open_window` can bring up.
@@ -311,10 +329,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SecurityStats {
                 blocked_copies: 3,
-                encrypted: true
+                encrypted: true,
+                locked: false,
             })
             .unwrap(),
-            json!({ "blockedCopies": 3, "encrypted": true })
+            json!({ "blockedCopies": 3, "encrypted": true, "locked": false })
         );
     }
 }

@@ -1,7 +1,29 @@
 //! Clipboard metadata used to avoid importing password-manager copies.
 
+/// What the clipboard says about its current content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Concealment {
+    /// A password manager marked it: do not read it.
+    Concealed,
+    Plain,
+    /// The check could not run (clipboard busy, no answer): fail closed,
+    /// skip this poll and try again on the next one.
+    Unknown,
+}
+
+impl Concealment {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn from_found(found: Option<bool>) -> Self {
+        match found {
+            Some(true) => Self::Concealed,
+            Some(false) => Self::Plain,
+            None => Self::Unknown,
+        }
+    }
+}
+
 pub trait ClipboardMeta {
-    fn concealed(&self) -> bool;
+    fn concealed(&self) -> Concealment;
 
     fn change_token(&self) -> Option<u64> {
         None
@@ -13,11 +35,11 @@ pub struct OsClipboardMeta;
 
 #[cfg(target_os = "macos")]
 impl ClipboardMeta for OsClipboardMeta {
-    fn concealed(&self) -> bool {
+    fn concealed(&self) -> Concealment {
         use objc2::rc::autoreleasepool;
         use objc2_app_kit::NSPasteboard;
 
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             autoreleasepool(|_| {
                 NSPasteboard::generalPasteboard()
                     .types()
@@ -32,8 +54,8 @@ impl ClipboardMeta for OsClipboardMeta {
                         })
                     })
             })
-        }))
-        .unwrap_or(false)
+        }));
+        Concealment::from_found(found.ok())
     }
 
     fn change_token(&self) -> Option<u64> {
@@ -48,11 +70,10 @@ impl ClipboardMeta for OsClipboardMeta {
 
 #[cfg(target_os = "windows")]
 impl ClipboardMeta for OsClipboardMeta {
-    fn concealed(&self) -> bool {
+    fn concealed(&self) -> Concealment {
         use windows::Win32::Foundation::HGLOBAL;
         use windows::Win32::System::DataExchange::{
-            GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-            OpenClipboard, RegisterClipboardFormatW,
+            GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         };
         use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -77,8 +98,10 @@ impl ClipboardMeta for OsClipboardMeta {
         }
 
         unsafe {
+            // Another process holds the clipboard (often the password
+            // manager that just wrote it): unknown, not plain.
             if OpenClipboard(None).is_err() {
-                return false;
+                return Concealment::Unknown;
             }
             let _close = ClipboardGuard;
             let excluded = register("ExcludeClipboardContentFromMonitorProcessing");
@@ -99,7 +122,11 @@ impl ClipboardMeta for OsClipboardMeta {
                 },
             );
             drop(_close);
-            concealed
+            if concealed {
+                Concealment::Concealed
+            } else {
+                Concealment::Plain
+            }
         }
     }
 
@@ -122,19 +149,49 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// The target (X11) or MIME type (Wayland) KeePassXC and KDE password
+/// managers add to a copied secret.
+#[cfg(target_os = "linux")]
+const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Checked where arboard reads: Wayland's data-control protocol when the
+/// compositor has it, else X11 (an X session or XWayland).
 #[cfg(target_os = "linux")]
 impl ClipboardMeta for OsClipboardMeta {
-    fn concealed(&self) -> bool {
-        // arboard exposes text, not the clipboard selection's target list where
-        // x-kde-passwordManagerHint is carried, so Linux cannot inspect it here.
-        false
+    fn concealed(&self) -> Concealment {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Some(found) = wayland_concealed() {
+                return found;
+            }
+        }
+        Concealment::from_found(crate::x11::clipboard_has_target(PASSWORD_HINT))
+    }
+}
+
+/// `None` when there is no usable data-control protocol, so arboard falls
+/// back to X11 and so does this check.
+#[cfg(target_os = "linux")]
+fn wayland_concealed() -> Option<Concealment> {
+    use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
+
+    match get_mime_types(ClipboardType::Regular, Seat::Unspecified) {
+        Ok(types) => Some(if types.contains(PASSWORD_HINT) {
+            Concealment::Concealed
+        } else {
+            Concealment::Plain
+        }),
+        Err(Error::ClipboardEmpty | Error::NoSeats | Error::NoMimeType) => Some(Concealment::Plain),
+        Err(
+            Error::MissingProtocol { .. } | Error::WaylandConnection(_) | Error::SocketOpenError(_),
+        ) => None,
+        Err(_) => Some(Concealment::Unknown),
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl ClipboardMeta for OsClipboardMeta {
-    fn concealed(&self) -> bool {
-        false
+    fn concealed(&self) -> Concealment {
+        Concealment::Plain
     }
 }
 
@@ -145,6 +202,15 @@ fn windows_format_concealed(excluded: bool, history: Option<u32>, cloud: Option<
 
 #[cfg(test)]
 mod tests {
+    use super::Concealment;
+
+    #[test]
+    fn an_unanswered_check_is_unknown_not_plain() {
+        assert_eq!(Concealment::from_found(Some(true)), Concealment::Concealed);
+        assert_eq!(Concealment::from_found(Some(false)), Concealment::Plain);
+        assert_eq!(Concealment::from_found(None), Concealment::Unknown);
+    }
+
     #[test]
     fn windows_concealed_formats_follow_their_value_rules() {
         assert!(super::windows_format_concealed(true, None, None));

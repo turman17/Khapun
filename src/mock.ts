@@ -197,7 +197,7 @@ export function mockSettingsApi(): SettingsApi {
   const params = new URLSearchParams(location.search);
   const stored = localStorage.getItem(SETTINGS_KEY);
   let settings: Settings = stored ? (JSON.parse(stored) as Settings) : structuredClone(DEFAULT_SETTINGS);
-  const stats = { blockedCopies: 12, encrypted: settings.encryptHistory };
+  const stats = { blockedCopies: 12, encrypted: settings.encryptHistory, locked: false };
   const channel = new BroadcastChannel(CHANNEL);
   const publish = (): void => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -253,7 +253,7 @@ export function mockSettingsApi(): SettingsApi {
       settings = { ...latest(), encryptHistory: enabled };
       stats.encrypted = enabled;
       publish();
-      return copy(stats);
+      return copy({ ...stats, locked: mockLocked() });
     },
     pasteLast: () => log("paste last"),
     openWindow(label) {
