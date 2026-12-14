@@ -11,9 +11,8 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { svg, type IconName } from "./icons";
 import * as ipc from "./ipc";
-import { isHistoryLocked, resetHistory } from "./ipc-ext";
 import { lockedPanel } from "./locked";
-import { SEPARATORS, type Entry, type Separator } from "./ipc";
+import { SEPARATORS, isHistoryLocked, type Entry, type Separator } from "./ipc";
 import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
 import { showToast } from "./toast";
@@ -129,6 +128,8 @@ export interface Api {
   persistSize(): Promise<void>;
   /** Drops a history that can no longer be decrypted. */
   resetHistory(): Promise<void>;
+  /** Retries the saved keychain key; keychain only. */
+  openPermission: typeof ipc.openPermission;
 }
 
 function tauriApi(): Api {
@@ -145,7 +146,8 @@ function tauriApi(): Api {
     pasteEntries: ipc.pasteEntries,
     copyEntries: ipc.copyEntries,
     onHistoryChanged: ipc.onHistoryChanged,
-    resetHistory,
+    resetHistory: ipc.resetHistory,
+    openPermission: ipc.openPermission,
     openAccessibilitySettings: () => invoke("open_accessibility_settings"),
     hideWindow: () => win.hide(),
     async showHistory() {
@@ -508,6 +510,7 @@ export function mountList(cfg: ListConfig): ListView {
     menu.close();
     const panel = lockedPanel({
       reset: () => api.resetHistory().then(() => location.reload()),
+      tryAgain: () => api.openPermission("keychain").then(() => location.reload()),
       // Closing only hides the window; nothing else is called.
       quit: () => void api.hideWindow().catch((e: unknown) => reportError("Could not close", e)),
     });

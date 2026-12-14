@@ -6,8 +6,7 @@
 // every mock tab (localStorage + BroadcastChannel stand in for `settings-changed`);
 // a shortcut ending in X is reported as "Already in use".
 // `?locked=1` makes the history undecryptable until "Start a fresh history".
-import { DEFAULT_SETTINGS, type Entry, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
-import { HISTORY_LOCKED, type ExtApi } from "./ipc-ext";
+import { DEFAULT_SETTINGS, HISTORY_LOCKED, type Entry, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -168,6 +167,10 @@ export function mockApi(): Api {
       console.info("[mock] open accessibility settings");
       return Promise.resolve();
     },
+    openPermission(kind) {
+      console.info("[mock] open permission", kind);
+      return Promise.resolve();
+    },
     hideWindow() {
       console.info("[mock] hide window");
       return Promise.resolve();
@@ -223,7 +226,13 @@ export function mockSettingsApi(): SettingsApi {
   };
 
   return {
-    ...mockExtApi(),
+    resetHistory: mockReset,
+    onSettingsChanged(handler) {
+      const channel = new BroadcastChannel(CHANNEL);
+      channel.onmessage = (e: MessageEvent<Settings>) => handler(e.data);
+      return Promise.resolve(() => channel.close());
+    },
+    appVersion: () => Promise.resolve("0.1.0"),
     getSettings: () => copy((settings = latest())),
     setSettings(next) {
       if (next.historyCap < 100 || next.historyCap > 2000) {
@@ -261,17 +270,5 @@ export function mockSettingsApi(): SettingsApi {
       location.href = label === "history" ? "/index.html" : `/${label}.html`;
       return Promise.resolve();
     },
-  };
-}
-
-export function mockExtApi(): ExtApi {
-  return {
-    resetHistory: mockReset,
-    onSettingsChanged(handler) {
-      const channel = new BroadcastChannel(CHANNEL);
-      channel.onmessage = (e: MessageEvent<Settings>) => handler(e.data);
-      return Promise.resolve(() => channel.close());
-    },
-    appVersion: () => Promise.resolve("0.1.0"),
   };
 }

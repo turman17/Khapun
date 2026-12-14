@@ -21,17 +21,20 @@ function makeButton(className: string, text: string): HTMLButtonElement {
 export interface LockedOptions {
   /** Calls reset_history; the caller reloads what it shows after. */
   reset(): Promise<void>;
+  /** Calls open_permission("keychain") to retry the saved key; the caller reloads what it shows after. */
+  tryAgain(): Promise<void>;
   /** History and Favorites offer Quit, which only closes the window. */
   quit?(): void;
 }
 
-/** Title, explanation, "Start a fresh history" with an inline confirmation, and Quit. */
+/** Title, explanation, "Try again", "Start a fresh history" with an inline confirmation, and Quit. */
 export function lockedPanel(opts: LockedOptions): HTMLElement {
   const panel = make("div", "locked");
   panel.setAttribute("role", "alert");
   const actions = make("div", "locked-actions");
+  const tryAgain = makeButton("button", "Try again");
   const fresh = makeButton("button primary", "Start a fresh history");
-  actions.append(fresh);
+  actions.append(tryAgain, fresh);
   if (opts.quit) {
     const quit = makeButton("button", "Quit");
     quit.addEventListener("click", () => opts.quit?.());
@@ -45,6 +48,20 @@ export function lockedPanel(opts: LockedOptions): HTMLElement {
   confirm.hidden = true;
   const error = make("div", "field-error");
   error.hidden = true;
+
+  tryAgain.addEventListener("click", () => {
+    tryAgain.disabled = true;
+    error.hidden = true;
+    opts
+      .tryAgain()
+      .catch((e: unknown) => {
+        error.textContent = `Could not unlock: ${e instanceof Error ? e.message : String(e)}`;
+        error.hidden = false;
+      })
+      .finally(() => {
+        tryAgain.disabled = false;
+      });
+  });
 
   fresh.addEventListener("click", () => {
     actions.hidden = true;

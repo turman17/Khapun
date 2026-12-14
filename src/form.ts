@@ -2,21 +2,18 @@
 // model that saves on change, and small DOM builders. DOM code stays thin.
 import { settingsApi, type PermissionKind, type PermissionState, type PermissionStatus, type Settings, type SettingsApi } from "./ipc";
 import { isMacPlatform, keyCaps } from "./hotkey";
-import { extApi, type ExtApi } from "./ipc-ext";
 
 export interface PageBackend {
   api: SettingsApi;
-  ext: ExtApi;
   hideWindow(): Promise<void>;
 }
 
 export async function loadBackend(): Promise<PageBackend> {
   // `import.meta.env.DEV` is false in production builds, so the mock is dropped there.
   if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
-    const { mockSettingsApi, mockExtApi } = await import("./mock");
+    const { mockSettingsApi } = await import("./mock");
     return {
       api: mockSettingsApi(),
-      ext: mockExtApi(),
       hideWindow: () => {
         console.info("[mock] hide window");
         return Promise.resolve();
@@ -24,7 +21,7 @@ export async function loadBackend(): Promise<PageBackend> {
     };
   }
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
-  return { api: settingsApi, ext: extApi, hideWindow: () => getCurrentWindow().hide() };
+  return { api: settingsApi, hideWindow: () => getCurrentWindow().hide() };
 }
 
 export type Os = "mac" | "windows" | "linux";

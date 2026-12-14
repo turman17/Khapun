@@ -2,7 +2,7 @@
 // Every control saves on change; a backend error shows under the field and the
 // control reverts to the last accepted value. Saves from other windows arrive
 // as `settings-changed` and update the controls in place.
-import { DEFAULT_SETTINGS, SEPARATORS, type Separator, type Settings } from "./ipc";
+import { DEFAULT_SETTINGS, SEPARATORS, isHistoryLocked, splitFieldError, statsLocked, type Separator, type Settings } from "./ipc";
 import { acceleratorFromKey, formatAccelerator } from "./hotkey";
 import {
   SettingsModel,
@@ -18,19 +18,18 @@ import {
   switchEl,
   type SettingsPatch,
 } from "./form";
-import { isHistoryLocked, splitFieldError, statsLocked } from "./ipc-ext";
 import { lockedPanel } from "./locked";
 import { showToast } from "./toast";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
 
-const { api, ext } = await loadBackend();
+const { api } = await loadBackend();
 const os = currentOs();
 const mac = os === "mac";
 const model = new SettingsModel(api, await api.getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)));
 const cards = permissionCards(api);
-void ext.onSettingsChanged((settings) => model.replace(settings));
+void api.onSettingsChanged((settings) => model.replace(settings));
 
 type PageId = "hotkeys" | "general" | "security" | "permissions" | "about";
 
@@ -441,7 +440,14 @@ function securityStatus(): { line: HTMLElement; locked: HTMLElement } {
   const locked = el("div", "group-box locked-box");
   locked.hidden = true;
   const showLocked = (on: boolean): void => {
-    if (on && locked.childElementCount === 0) locked.append(lockedPanel({ reset: () => ext.resetHistory().then(refresh) }));
+    if (on && locked.childElementCount === 0) {
+      locked.append(
+        lockedPanel({
+          reset: () => api.resetHistory().then(refresh),
+          tryAgain: () => api.openPermission("keychain").then(refresh),
+        }),
+      );
+    }
     if (!on) locked.replaceChildren();
     locked.hidden = !on;
   };
@@ -499,7 +505,7 @@ function aboutPage(): HTMLElement {
   const page = el("div", "section about");
   const repo = el("p", "selectable", "https://github.com/turman17/khapun");
   const version = el("p", "about-version", "Version");
-  void ext
+  void api
     .appVersion()
     .then((v) => (version.textContent = `Version ${v}`))
     .catch((e: unknown) => console.error("Could not read the version", e));

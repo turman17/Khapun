@@ -1,17 +1,16 @@
 // Welcome window: four-step first-run tour. Onboarding completes only on Finish;
 // closing the window early shows the tour again next launch.
-import { DEFAULT_SETTINGS } from "./ipc";
+import { DEFAULT_SETTINGS, splitFieldError } from "./ipc";
 import { SettingsModel, currentOs, el, errorText, fieldRow, keyCapsEl, loadBackend, permissionCards, showError, switchEl } from "./form";
-import { splitFieldError } from "./ipc-ext";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
 
-const { api, ext, hideWindow } = await loadBackend();
+const { api, hideWindow } = await loadBackend();
 const mac = currentOs() === "mac";
 const model = new SettingsModel(api, await api.getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)));
 const cards = permissionCards(api);
-void ext.onSettingsChanged((settings) => model.replace(settings));
+void api.onSettingsChanged((settings) => model.replace(settings));
 
 interface Step {
   title: string;

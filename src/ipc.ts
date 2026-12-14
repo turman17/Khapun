@@ -238,6 +238,29 @@ export function openWindow(label: WindowLabel): Promise<void> {
   return invoke("open_window", { label });
 }
 
+/** Tauri rejects with the bare string, the mock with an Error. */
+export function isHistoryLocked(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)) === HISTORY_LOCKED;
+}
+
+/** `locked` is new in SecurityStats; absent means an older core, so not locked. */
+export function statsLocked(stats: SecurityStats): boolean {
+  return (stats as SecurityStats & { locked?: boolean }).locked === true;
+}
+
+/** "hotkeyHistory: Already in use" -> field and message; anything else has no field. */
+export function splitFieldError(message: string): { field: keyof Settings | null; text: string } {
+  const match = /^([a-z][A-Za-z]*):\s*(.+)$/s.exec(message);
+  const field = match?.[1];
+  if (!field || !match[2] || !Object.hasOwn(DEFAULT_SETTINGS, field)) return { field: null, text: message };
+  return { field: field as keyof Settings, text: match[2] };
+}
+
+export async function appVersion(): Promise<string> {
+  const { getVersion } = await import("@tauri-apps/api/app");
+  return getVersion();
+}
+
 /** Backend for the Welcome and Settings pages: these wrappers, or `mockSettingsApi()`. */
 export interface SettingsApi {
   getSettings: typeof getSettings;
@@ -252,6 +275,7 @@ export interface SettingsApi {
   setEncryption: typeof setEncryption;
   pasteLast: typeof pasteLast;
   openWindow: typeof openWindow;
+  appVersion: typeof appVersion;
 }
 
 export const settingsApi: SettingsApi = {
@@ -267,4 +291,5 @@ export const settingsApi: SettingsApi = {
   setEncryption,
   pasteLast,
   openWindow,
+  appVersion,
 };
