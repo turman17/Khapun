@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
+use crate::crypto::Cipher;
 use crate::ipc::{
     Entry, ListQuery, MoveDirection, PasteOutcome, PermissionKind, PermissionStatus, SecurityStats,
     Separator, Settings, WindowLabel, HISTORY_CHANGED,
@@ -16,7 +17,7 @@ use crate::ipc::{
 use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
 use crate::secrets::{secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
-use crate::watcher::WatcherFlags;
+use crate::watcher::{NewText, WatcherConfig, WatcherFlags};
 use crate::{
     hotkeys, permissions, settings, show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW,
     SETTINGS_WINDOW, WELCOME_WINDOW,
@@ -178,6 +179,71 @@ fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(
     }
     store.evict(0).map_err(to_ipc)?;
     Ok(())
+}
+
+/// Store a new clipboard copy, move it to the keychain when the watcher says
+/// so (an ignored app with "record as secret"), and trim History to `cap`.
+/// If the keychain refuses, a newly created row is dropped rather than kept
+/// in plain text.
+pub fn record_copy(
+    store: &mut Store,
+    secrets: &dyn SecretStore,
+    new: NewText,
+    cap: usize,
+) -> Result<(), String> {
+    let entry = store
+        .record_with_source_app(&new.text, new.source_app.as_deref())
+        .map_err(to_ipc)?;
+    if new.as_secret {
+        if let Err(err) = make_secret(store, secrets, entry.id) {
+            if entry.created_at == entry.last_used_at {
+                let _ = store.delete(entry.id);
+            }
+            return Err(err);
+        }
+    }
+    store.evict(cap).map_err(to_ipc)?;
+    Ok(())
+}
+
+/// Bring the rows in line with `on`: encrypt plain rows or decrypt old ones.
+/// The key comes from the keychain (created on first use); it is only fetched
+/// when there is something to do, so "off" never touches the keychain.
+pub fn apply_encryption(
+    store: &mut Store,
+    secrets: &dyn SecretStore,
+    on: bool,
+) -> Result<(), String> {
+    if !on && !store.encrypted() && !store.has_encrypted_rows().map_err(to_ipc)? {
+        return Ok(());
+    }
+    let cipher = Cipher::from_secret_store(secrets).map_err(|err| err.to_string())?;
+    store.set_encryption(on, cipher).map_err(to_ipc)
+}
+
+/// What the watcher needs to know from the settings.
+pub fn watcher_config(settings: &Settings) -> WatcherConfig {
+    WatcherConfig {
+        honour_concealed: settings.honour_concealed,
+        ignored_apps: settings.ignored_apps.clone(),
+        ignored_as_secret: settings.ignored_as_secret,
+    }
+}
+
+/// Drop non-favorite entries past the retention period, if one is set.
+pub fn apply_retention(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(days) = state.settings().retention_days else {
+        return;
+    };
+    let evicted = state
+        .store()
+        .and_then(|mut store| store.evict_older_than(days).map_err(to_ipc));
+    match evicted {
+        Ok(0) => {}
+        Ok(_) => notify_changed(app),
+        Err(err) => eprintln!("khapun: retention cleanup failed: {err}"),
+    }
 }
 
 /// Hide every visible window and return the labels of those hidden.
@@ -408,6 +474,15 @@ pub fn set_settings(
     let next = settings::validate(settings).map_err(|err| err.to_string())?;
     let previous = state.settings();
 
+    // First, so a keychain refusal leaves every setting as it was.
+    if next.encrypt_history != previous.encrypt_history {
+        apply_encryption(
+            &mut *state.store()?,
+            state.secrets.as_ref(),
+            next.encrypt_history,
+        )?;
+    }
+
     let hotkeys_changed = settings::hotkey_fields(&next) != settings::hotkey_fields(&previous);
     if hotkeys_changed {
         hotkeys::apply(&app, &next).map_err(|err| err.to_string())?;
@@ -422,18 +497,20 @@ pub fn set_settings(
     if next.launch_at_login != previous.launch_at_login {
         set_autostart(&app, next.launch_at_login)?;
     }
+    state.flags.update_config(watcher_config(&next));
     if next.history_cap != previous.history_cap {
-        let evicted = state
-            .store()?
-            .evict(next.history_cap as usize)
-            .map_err(to_ipc)?;
+        let evicted = {
+            let mut store = state.store()?;
+            store.set_cap(next.history_cap as usize);
+            store.evict(next.history_cap as usize).map_err(to_ipc)?
+        };
         if evicted > 0 {
             notify_changed(&app);
         }
     }
-    // TODO(D1 wiring): retention eviction (store has no method yet).
-    // TODO(D1 wiring): encryption on/off (set_encryption, crypto.rs).
-    // TODO(D1 wiring): watcher config (honour_concealed, ignored_apps, ignored_as_secret).
+    if next.retention_days != previous.retention_days {
+        apply_retention(&app);
+    }
     Ok(next)
 }
 
@@ -486,20 +563,26 @@ pub fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     Ok(())
 }
 
+/// `encrypted` is what the store actually does, so a refused keychain at
+/// launch shows as "off" even when the setting is on.
 #[tauri::command]
-pub fn security_stats() -> SecurityStats {
-    // TODO(D1 wiring): blocked count from the watcher, encrypted from the store.
+pub fn security_stats(state: State<'_, AppState>) -> SecurityStats {
     SecurityStats {
-        blocked_copies: 0,
-        encrypted: false,
+        blocked_copies: state.flags.blocked_count(),
+        encrypted: state.store().is_ok_and(|store| store.encrypted()),
     }
 }
 
-#[tauri::command]
-pub fn set_encryption(enabled: bool) -> Result<SecurityStats, String> {
-    // TODO(D1 wiring): re-encrypt or decrypt the history (crypto.rs, store.rs).
-    let _ = enabled;
-    Ok(security_stats())
+/// Rewrite the history encrypted or plain, then remember the choice. Async:
+/// the keychain may show a prompt.
+#[tauri::command(async)]
+pub fn set_encryption(state: State<'_, AppState>, enabled: bool) -> Result<SecurityStats, String> {
+    apply_encryption(&mut *state.store()?, state.secrets.as_ref(), enabled)?;
+    state.save_settings(Settings {
+        encrypt_history: enabled,
+        ..state.settings()
+    })?;
+    Ok(security_stats(state))
 }
 
 pub fn window_label(label: WindowLabel) -> &'static str {
@@ -702,6 +785,97 @@ mod tests {
         assert!(store.get(plain).is_err());
         assert!(store.get(fav).unwrap().is_favorite);
         assert_eq!(secrets.get(&secret_key(secret)), Err(SecretError::NotFound));
+    }
+
+    fn copied(text: &str, as_secret: bool) -> NewText {
+        NewText {
+            text: text.into(),
+            source_app: Some("Bitwarden".into()),
+            as_secret,
+        }
+    }
+
+    fn history(store: &Store) -> Vec<Entry> {
+        let all = ListQuery {
+            filter: String::new(),
+            favorites_only: false,
+        };
+        store.list(&all).unwrap()
+    }
+
+    #[test]
+    fn record_copy_as_secret_keeps_the_text_out_of_the_database() {
+        let mut store = Store::open_in_memory().unwrap();
+        let secrets = InMemorySecretStore::default();
+        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
+
+        let entry = &history(&store)[0];
+        assert!(entry.is_secret);
+        assert_eq!(entry.content, "");
+        assert_eq!(entry_text(&store, &secrets, entry.id).unwrap(), "hunter2");
+    }
+
+    #[test]
+    fn record_copy_as_secret_drops_the_row_when_the_keychain_refuses() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(record_copy(&mut store, &BrokenSecretStore, copied("hunter2", true), 10).is_err());
+        assert!(history(&store).is_empty());
+    }
+
+    #[test]
+    fn history_cap_limits_the_list_and_the_kept_rows() {
+        let mut store = Store::open_in_memory().unwrap();
+        let secrets = InMemorySecretStore::default();
+        store.set_cap(3);
+        for i in 0..5 {
+            record_copy(&mut store, &secrets, copied(&format!("item {i}"), false), 4).unwrap();
+        }
+        let list = history(&store);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].content, "item 4");
+
+        // Raising the cap shows the fourth row the watcher kept.
+        store.set_cap(10);
+        assert_eq!(history(&store).len(), 4);
+    }
+
+    #[test]
+    fn apply_encryption_rewrites_rows_both_ways() {
+        let (mut store, secrets, id) = setup("plain text");
+
+        apply_encryption(&mut store, &secrets, true).unwrap();
+        assert!(store.encrypted());
+        assert!(store.has_encrypted_rows().unwrap());
+        assert_eq!(store.get(id).unwrap().content, "plain text");
+
+        apply_encryption(&mut store, &secrets, false).unwrap();
+        assert!(!store.encrypted());
+        assert!(!store.has_encrypted_rows().unwrap());
+        assert_eq!(store.get(id).unwrap().content, "plain text");
+    }
+
+    #[test]
+    fn apply_encryption_without_a_keychain_stays_plain() {
+        let (mut store, _, id) = setup("plain text");
+        assert!(apply_encryption(&mut store, &BrokenSecretStore, true).is_err());
+        assert!(!store.encrypted());
+        assert_eq!(store.get(id).unwrap().content, "plain text");
+        // Off with nothing encrypted never asks the keychain.
+        apply_encryption(&mut store, &BrokenSecretStore, false).unwrap();
+    }
+
+    #[test]
+    fn watcher_config_follows_settings() {
+        let settings = Settings {
+            honour_concealed: false,
+            ignored_apps: vec!["Vault".into()],
+            ignored_as_secret: true,
+            ..Settings::default()
+        };
+        let config = watcher_config(&settings);
+        assert!(!config.honour_concealed);
+        assert_eq!(config.ignored_apps, ["Vault"]);
+        assert!(config.ignored_as_secret);
     }
 
     #[test]

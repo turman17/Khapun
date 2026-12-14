@@ -56,6 +56,8 @@ pub fn content_hash(content: &str) -> String {
 pub struct Store {
     conn: Connection,
     cipher: Option<Cipher>,
+    /// How many entries History shows (and the watcher keeps).
+    cap: usize,
     /// Last timestamp handed out; new ones are strictly later so that
     /// "newest first" is well defined even within one clock tick.
     last_stamp: Option<OffsetDateTime>,
@@ -131,8 +133,28 @@ impl Store {
         Ok(Self {
             conn,
             cipher,
+            cap: HISTORY_CAP,
             last_stamp,
         })
+    }
+
+    /// Change how many entries [`Store::list`] returns for History.
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+
+    /// Whether new and rewritten rows are encrypted.
+    pub fn encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    /// Whether any row is stored encrypted (it then needs the key to be read).
+    pub fn has_encrypted_rows(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE enc = 1)",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Insert `content`, or bump the existing identical entry to the top.
@@ -220,7 +242,7 @@ impl Store {
         let limit = if query.favorites_only {
             usize::MAX
         } else {
-            HISTORY_CAP
+            self.cap
         };
         let mut out = Vec::new();
         for entry in rows {

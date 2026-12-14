@@ -14,7 +14,7 @@ Three groups run in parallel after S1 fixes the contract: Rust security (A), Rus
 - [x] B2 (S) Icons: SVG mark → `icons/tray.png` + `tray@2x.png` (template, black on transparent) and regenerated app icons via `bun tauri icon`; tray uses the template icon.  owns: src-tauri/icons/*, docs/design/icon.svg  needs: nothing  group: B  verify: `bun tauri dev` shows the icon
 - [x] C1 (M) Welcome page: `welcome.html` + `src/welcome.ts`, 4 steps, permission cards polling `permission_status`, options toggles, Done → `complete_onboarding`.  owns: welcome.html, src/welcome.ts, src/form.ts, src/styles-pages.css  needs: S1  group: C  verify: browser mock + manual
 - [x] C2 (M) Settings page: `settings.html` + `src/settings.ts`, sections per spec, hotkey recorder `src/hotkey.ts` (pure, tested: keydown → accelerator string, format for display), save on change with inline errors.  owns: settings.html, src/settings.ts, src/hotkey.ts, src/hotkey.test.ts  needs: C1  group: C  verify: `bun test hotkey`, browser mock
-- [ ] D1 (S) Integration: lead merges A, B, C; wire A's functions into B's commands; CHANGELOG + README sections (Permissions, Settings, Security).  owns: CHANGELOG.md, README.md  needs: A1 A2 B1 B2 C1 C2  verify: verify.sh + manual script from spec
+- [x] D1 (S) Integration: lead merges A, B, C; wire A's functions into B's commands; CHANGELOG + README sections (Permissions, Settings, Security).  owns: CHANGELOG.md, README.md  needs: A1 A2 B1 B2 C1 C2  verify: verify.sh + manual script from spec
 
 ## Risks
 - Reading pasteboard types on macOS from the polling thread: NSPasteboard is thread-safe for reads, but keep calls short; if it misbehaves, hop to the main thread like the keystroke path.

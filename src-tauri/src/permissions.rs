@@ -1,6 +1,10 @@
 //! What the OS has granted Khapun, for the Welcome and Settings pages:
 //! Accessibility (macOS, to paste for you) and the keychain (secrets and the
-//! history key). Polled by the UI every few seconds, so every check is cheap.
+//! history key). Polled by the UI every few seconds, so every check is cheap:
+//! the keychain probe writes an item, so its result is cached for a minute.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::ipc::{PermissionKind, PermissionState, PermissionStatus};
 use crate::paste;
@@ -8,6 +12,13 @@ use crate::secrets::SecretStore;
 
 /// Keychain account used only to check that we can write and read an item.
 const PROBE_KEY: &str = "probe";
+
+/// How long a keychain probe result is reused.
+const PROBE_TTL: Duration = Duration::from_secs(60);
+
+type ProbeCache = Mutex<Option<(Instant, PermissionStatus)>>;
+
+static KEYCHAIN_PROBE: ProbeCache = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
 const KEYCHAIN_NAME: &str = "macOS Keychain";
@@ -17,7 +28,10 @@ const KEYCHAIN_NAME: &str = "Windows Credential Manager";
 const KEYCHAIN_NAME: &str = "Secret Service";
 
 pub fn statuses(secrets: &dyn SecretStore) -> Vec<PermissionStatus> {
-    vec![accessibility(), keychain(secrets)]
+    vec![
+        accessibility(),
+        cached_keychain(&KEYCHAIN_PROBE, secrets, Instant::now()),
+    ]
 }
 
 /// Bring up whatever the user has to change for `kind`.
@@ -87,6 +101,23 @@ fn accessibility_linux(wayland: bool) -> PermissionStatus {
     )
 }
 
+/// The last probe result if it is younger than [`PROBE_TTL`], else a new probe.
+fn cached_keychain(
+    cache: &ProbeCache,
+    secrets: &dyn SecretStore,
+    now: Instant,
+) -> PermissionStatus {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, status)) = cache.as_ref() {
+        if now.duration_since(*at) < PROBE_TTL {
+            return status.clone();
+        }
+    }
+    let status = keychain(secrets);
+    *cache = Some((now, status.clone()));
+    status
+}
+
 /// Granted when a dummy item can be written, read back and removed.
 fn keychain(secrets: &dyn SecretStore) -> PermissionStatus {
     let works = secrets
@@ -140,6 +171,43 @@ mod tests {
     #[test]
     fn keychain_probe_reports_not_granted_when_refused() {
         assert_eq!(keychain(&LockedKeychain).state, PermissionState::NotGranted);
+    }
+
+    /// Counts writes so the test can see when the keychain was probed.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: InMemorySecretStore,
+        puts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SecretStore for CountingStore {
+        fn put(&self, key: &str, value: &str) -> Result<(), SecretError> {
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put(key, value)
+        }
+        fn get(&self, key: &str) -> Result<String, SecretError> {
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &str) -> Result<(), SecretError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn keychain_probe_is_reused_for_a_minute() {
+        let cache = ProbeCache::default();
+        let secrets = CountingStore::default();
+        let start = Instant::now();
+        let puts = || secrets.puts.load(std::sync::atomic::Ordering::SeqCst);
+
+        cached_keychain(&cache, &secrets, start);
+        cached_keychain(&cache, &secrets, start + Duration::from_secs(2));
+        cached_keychain(&cache, &secrets, start + Duration::from_secs(59));
+        assert_eq!(puts(), 1);
+
+        let s = cached_keychain(&cache, &secrets, start + PROBE_TTL);
+        assert_eq!(puts(), 2);
+        assert_eq!(s.state, PermissionState::Granted);
     }
 
     #[test]
