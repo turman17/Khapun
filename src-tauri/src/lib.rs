@@ -1,23 +1,23 @@
 //! Khapun core: tray, windows, global hotkeys and the IPC surface.
 //! The WebView UI (`src/`) is a thin list view; everything stateful lives here.
 
-pub mod commands; // A6: full #[tauri::command] set
+pub mod commands;
 pub mod ipc;
 pub mod paste; // A4: join + synthesized paste
 pub mod secrets; // A5: keychain-backed content
-pub mod store; // A2: SQLite entries
+pub mod store;
 pub mod tray;
-pub mod watcher; // A3: clipboard polling // A6: tray menu incl. Pause capture / Launch at login
+pub mod watcher;
 
-use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::TrayIconBuilder,
-    AppHandle, Manager, RunEvent, WindowEvent,
-};
+use std::sync::{Arc, Mutex};
+
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-use ipc::{Entry, ListQuery};
+use commands::AppState;
+use store::{Store, HISTORY_CAP};
+use watcher::WatcherFlags;
 
 pub const HISTORY_WINDOW: &str = "history";
 pub const FAVORITES_WINDOW: &str = "favorites";
@@ -28,15 +28,7 @@ const PRIMARY: Modifiers = Modifiers::SUPER;
 #[cfg(not(target_os = "macos"))]
 const PRIMARY: Modifiers = Modifiers::CONTROL;
 
-/// Placeholder so the IPC round trip works end to end; A6 replaces it with
-/// the store-backed implementation in `commands.rs`.
-#[tauri::command]
-fn list_entries(query: ListQuery) -> Vec<Entry> {
-    let _ = query;
-    Vec::new()
-}
-
-fn show_window(app: &AppHandle, label: &str) {
+pub(crate) fn show_window(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
         let _ = window.show();
         let _ = window.set_focus();
@@ -74,40 +66,27 @@ fn register_shortcuts(app: &AppHandle) -> Result<(), tauri_plugin_global_shortcu
     Ok(())
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_history = MenuItem::with_id(app, "open-history", "Open History", true, None::<&str>)?;
-    let open_favorites =
-        MenuItem::with_id(app, "open-favorites", "Open Favorites", true, None::<&str>)?;
-    // TODO(A6): "Pause capture" (checkbox, reflected in the icon) and "Launch at login".
-    let quit = MenuItem::with_id(app, "quit", "Quit Khapun", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &open_history,
-            &open_favorites,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )?;
+/// Open the history database under the app data dir, creating the dir.
+fn open_store(app: &AppHandle) -> Result<Store, Box<dyn std::error::Error>> {
+    let dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(Store::open(dir.join("khapun.db"))?)
+}
 
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .expect("bundle.icon is set in tauri.conf.json");
-
-    TrayIconBuilder::with_id("main")
-        .icon(icon)
-        .tooltip("Khapun")
-        .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open-history" => show_window(app, HISTORY_WINDOW),
-            "open-favorites" => show_window(app, FAVORITES_WINDOW),
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .build(app)?;
-    Ok(())
+/// Record each new clipboard text, trim History to the cap, and notify windows.
+fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
+    let app = app.clone();
+    watcher::spawn(flags, move |text| {
+        let state = app.state::<AppState>();
+        let Ok(mut store) = state.store.lock() else {
+            return;
+        };
+        let recorded = store.record(&text).and_then(|_| store.evict(HISTORY_CAP));
+        drop(store);
+        if recorded.is_ok() {
+            commands::notify_changed(&app);
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -118,15 +97,32 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None,
         ))
-        .invoke_handler(tauri::generate_handler![list_entries])
+        .invoke_handler(tauri::generate_handler![
+            commands::list_entries,
+            commands::toggle_favorite,
+            commands::set_label,
+            commands::move_entry,
+            commands::delete_entry,
+            commands::set_paused,
+            commands::set_secret,
+            commands::reveal_secret,
+            commands::paste_entries,
+            commands::open_accessibility_settings,
+        ])
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let handle = app.handle();
+            let flags = Arc::new(WatcherFlags::default());
+            app.manage(AppState {
+                store: Mutex::new(open_store(handle)?),
+                flags: flags.clone(),
+            });
             register_shortcuts(handle)?;
-            build_tray(handle)?;
+            tray::build(handle)?;
+            start_watcher(handle, flags);
             Ok(())
         })
         .on_window_event(|window, event| match event {
