@@ -3,8 +3,8 @@
 
 pub mod commands;
 pub mod ipc;
-pub mod paste; // A4: join + synthesized paste
-pub mod secrets; // A5: keychain-backed content
+pub mod paste;
+pub mod secrets;
 pub mod store;
 pub mod tray;
 pub mod watcher;
@@ -118,6 +118,7 @@ pub fn run() {
             let flags = Arc::new(WatcherFlags::default());
             app.manage(AppState {
                 store: Mutex::new(open_store(handle)?),
+                secrets: Box::new(secrets::KeyringStore),
                 flags: flags.clone(),
             });
             register_shortcuts(handle)?;

@@ -1,7 +1,8 @@
 // IPC contract between the WebView UI and the Rust core.
 // Keep in sync with src-tauri/src/ipc.rs (serde `rename_all = "camelCase"`).
 //
-// Commands (Rust `#[tauri::command]`, invoked by the wrappers below):
+// Commands (Rust `#[tauri::command]` in src-tauri/src/commands.rs, invoked by
+// the wrappers below):
 //   list_entries(query: ListQuery) -> Entry[]
 //   toggle_favorite(id) -> Entry
 //   set_label(id, label) -> Entry
@@ -11,11 +12,9 @@
 //   reveal_secret(id) -> string
 //   paste_entries(ids: number[], separator: Separator) -> PasteOutcome
 //   set_paused(paused: boolean)
+//   open_accessibility_settings()
 // Events (Rust -> UI):
 //   history-changed (no payload): the list changed, call list_entries again.
-//
-// Only list_entries is implemented in Rust so far (A1); the other wrappers
-// reject at runtime until A6 wires them up.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";

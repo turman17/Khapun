@@ -1,7 +1,7 @@
 //! IPC contract between the Rust core and the WebView UI.
 //! Keep in sync with `src/ipc.ts` (same field names via `rename_all = "camelCase"`).
 //!
-//! Commands (`#[tauri::command]`, registered in `lib.rs`):
+//! Commands (`#[tauri::command]` in `commands.rs`, registered in `lib.rs`):
 //!   list_entries(query: ListQuery) -> Vec<Entry>
 //!   toggle_favorite(id) -> Entry
 //!   set_label(id, label) -> Entry
@@ -11,10 +11,9 @@
 //!   reveal_secret(id) -> String
 //!   paste_entries(ids: Vec<i64>, separator: Separator) -> PasteOutcome
 //!   set_paused(paused: bool)
+//!   open_accessibility_settings()
 //! Events (Rust -> UI):
 //!   `history-changed` (no payload): the list changed, the UI re-queries.
-//!
-//! Only `list_entries` exists so far (A1); A6 adds the rest in `commands.rs`.
 
 use serde::{Deserialize, Serialize};
 
