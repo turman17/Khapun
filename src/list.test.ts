@@ -1,6 +1,22 @@
 import { expect, test } from "bun:test";
 import type { Entry } from "./ipc";
-import { circled, clipboardStatus, copiedLabel, dayLabel, groupByDay, joinTexts, matchesFavorite, parseSeparator, preview, textStats } from "./list";
+import {
+  circled,
+  clipboardStatus,
+  copiedLabel,
+  dayLabel,
+  groupByDay,
+  imageLabel,
+  joinTexts,
+  kindActions,
+  kindIcon,
+  linkHost,
+  matchesFavorite,
+  multiPreviewLine,
+  parseSeparator,
+  preview,
+  textStats,
+} from "./list";
 
 const entry = (over: Partial<Entry>): Entry => ({
   id: 1,
@@ -62,6 +78,51 @@ test("favorites search never matches secret content even if present", () => {
   expect(matchesFavorite(leaked, "hunter")).toBe(false);
 });
 
+test("favorites search matches image entries by label only", () => {
+  const image = entry({ kind: "image", content: "", label: "Screenshot 2026-12-14 22:30" });
+  expect(matchesFavorite(image, "screenshot")).toBe(true);
+  expect(matchesFavorite(image, "nope")).toBe(false);
+});
+
+test("kindIcon: secret and (outside Favorites) starred entries override the kind icon", () => {
+  const link = entry({ kind: "link", isSecret: false, isFavorite: false });
+  expect(kindIcon(link, false)).toBe("link");
+  expect(kindIcon(entry({ kind: "file", isFavorite: false }), false)).toBe("file");
+  expect(kindIcon(entry({ kind: "image", isFavorite: false }), false)).toBe("image");
+  expect(kindIcon(entry({ kind: "text", isSecret: true, isFavorite: false }), false)).toBe("lock");
+  expect(kindIcon(entry({ kind: "link", isFavorite: true }), false)).toBe("star");
+  // Inside Favorites the kind icon wins even though every row there is a favorite.
+  expect(kindIcon(entry({ kind: "link", isFavorite: true }), true)).toBe("link");
+});
+
+test("imageLabel prefers the entry's label, else falls back to its pixel size", () => {
+  expect(imageLabel(entry({ kind: "image", label: "Screenshot 2026-12-14 22:30" }))).toBe("Screenshot 2026-12-14 22:30");
+  expect(imageLabel(entry({ kind: "image", label: null, width: 1280, height: 720 }))).toBe("Image 1280×720");
+  expect(imageLabel(entry({ kind: "image", label: null, width: null, height: null }))).toBe("Image");
+});
+
+test("linkHost extracts the host, or null if it doesn't parse as a URL", () => {
+  expect(linkHost("https://github.com/turman17/khapun")).toBe("github.com");
+  expect(linkHost("not a url")).toBeNull();
+});
+
+test("multiPreviewLine shows images as a bracketed placeholder between text lines", () => {
+  expect(multiPreviewLine(entry({ kind: "text", content: "hello" }))).toBe("hello");
+  expect(multiPreviewLine(entry({ kind: "text", content: "secret", isSecret: true }))).toBe("••••••");
+  expect(multiPreviewLine(entry({ kind: "image", label: "Image 1280×720" }))).toBe("[Image 1280×720]");
+});
+
+test("kindActions: Open for links and files, Reveal for files and images only", () => {
+  expect(kindActions(entry({ kind: "text" })).map((i) => ("label" in i ? i.label : i.kind))).toEqual([]);
+  const linkLabels = kindActions(entry({ kind: "link" })).map((i) => ("label" in i ? i.label : i.kind));
+  expect(linkLabels).toEqual(["Open"]);
+  const fileLabels = kindActions(entry({ kind: "file" })).map((i) => ("label" in i ? i.label : i.kind));
+  expect(fileLabels.length).toBe(2);
+  expect(fileLabels[0]).toBe("Open");
+  const imageLabels = kindActions(entry({ kind: "image" })).map((i) => ("label" in i ? i.label : i.kind));
+  expect(imageLabels.length).toBe(1);
+});
+
 // Local-time dates so the day maths holds in any time zone. 14 Dec 2026 is a Monday.
 const NOW = new Date(2026, 11, 14, 15, 55, 23);
 const at = (y: number, m: number, d: number, h = 12, min = 0, s = 0): string => new Date(y, m, d, h, min, s).toISOString();
@@ -113,4 +174,10 @@ test("clipboardStatus names the count and the paste shortcut", () => {
   expect(clipboardStatus(0, true)).toBe("Nothing selected");
   expect(clipboardStatus(1, true)).toBe("1 entry on clipboard · ⌘V anywhere");
   expect(clipboardStatus(3, false)).toBe("3 entries on clipboard · Ctrl+V anywhere");
+});
+
+test("clipboardStatus switches to the in-order paste hint when images are ticked", () => {
+  expect(clipboardStatus(3, true, 1)).toBe("3 entries, 1 image · Enter pastes in order");
+  expect(clipboardStatus(4, true, 2)).toBe("4 entries, 2 images · Enter pastes in order");
+  expect(clipboardStatus(1, false, 1)).toBe("1 entry, 1 image · Enter pastes in order");
 });

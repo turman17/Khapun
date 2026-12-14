@@ -1,7 +1,7 @@
 // Favorites window: starred snippets with labels, manual order and secrets.
 import { svg } from "./icons";
 import type { Entry } from "./ipc";
-import { MASK, loadApi, matchesFavorite, mountList, reportError } from "./list";
+import { MASK, kindActions, loadApi, matchesFavorite, mountList, reportError } from "./list";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
@@ -33,6 +33,7 @@ const view = mountList({
     // Hidden rows would make a move jump past them, so reorder only unfiltered.
     const moveLabel = (label: string): string => (filtering ? `${label} (clear filter first)` : label);
     return [
+      ...kindActions(entry),
       { kind: "item", label: "Edit label", run: () => editLabel(entry) },
       {
         kind: "item",

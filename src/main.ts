@@ -1,5 +1,5 @@
 // History window: every captured snippet, newest first, grouped by day.
-import { loadApi, mountList, reportError } from "./list";
+import { kindActions, loadApi, mountList, reportError } from "./list";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
@@ -13,6 +13,7 @@ const view = mountList({
   empty: { icon: "clipboard", title: "Nothing copied yet", hint: "Copy something and it shows up here." },
   load: (filter) => api.listEntries({ filter, favoritesOnly: false }),
   actions: (entry) => [
+    ...kindActions(entry),
     {
       kind: "item",
       label: entry.isFavorite ? "Remove from Favorites" : "Add to Favorites",
