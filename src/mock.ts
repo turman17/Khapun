@@ -38,6 +38,7 @@ export function mockApi(): Api {
       label: null,
       position: null,
       isSecret: false,
+      sourceApp: "Mock App",
     };
   });
   let nextPosition = 0;

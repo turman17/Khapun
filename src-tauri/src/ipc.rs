@@ -35,6 +35,9 @@ pub struct Entry {
     /// Manual order among favorites; `None` for non-favorites.
     pub position: Option<i64>,
     pub is_secret: bool,
+    /// Name of the app the text was copied from, when known.
+    #[serde(default)]
+    pub source_app: Option<String>,
 }
 
 /// How selected entries are joined before pasting.
@@ -86,6 +89,7 @@ mod tests {
             label: None,
             position: None,
             is_secret: false,
+            source_app: None,
         };
         assert_eq!(
             serde_json::to_value(&entry).unwrap(),
@@ -98,6 +102,7 @@ mod tests {
                 "label": null,
                 "position": null,
                 "isSecret": false,
+                "sourceApp": null,
             })
         );
     }

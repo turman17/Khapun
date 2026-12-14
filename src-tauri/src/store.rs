@@ -396,5 +396,6 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         label: row.get(5)?,
         position: row.get(6)?,
         is_secret: row.get(7)?,
+        source_app: None,
     })
 }

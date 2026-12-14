@@ -32,6 +32,8 @@ export interface Entry {
   position: number | null;
   /** Content lives in the OS keychain; `content` is empty. */
   isSecret: boolean;
+  /** Name of the app the text was copied from, when known. */
+  sourceApp: string | null;
 }
 
 export const SEPARATORS = ["newline", "blankLine", "space", "none"] as const;

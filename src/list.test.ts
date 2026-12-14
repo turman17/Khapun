@@ -11,6 +11,7 @@ const entry = (over: Partial<Entry>): Entry => ({
   label: null,
   position: 0,
   isSecret: false,
+  sourceApp: null,
   ...over,
 });
 
