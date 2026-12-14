@@ -6,7 +6,7 @@
 //! `content_hash` is a per-row placeholder, so nothing derived from the secret
 //! is written to the file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
@@ -18,14 +18,13 @@ use crate::ipc::{Entry, EntryKind, ListQuery, MoveDirection};
 /// Default number of entries shown in (and kept by) History.
 pub const HISTORY_CAP: usize = 500;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// RFC 3339 in UTC with fixed-width nanoseconds, so text order equals time order.
 const TIMESTAMP: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z");
 
-const COLUMNS: &str =
-    "id, content, created_at, last_used_at, is_favorite, label, position, is_secret, source_app, enc";
+const COLUMNS: &str = "id, content, created_at, last_used_at, is_favorite, label, position, is_secret, source_app, enc, kind, media_path, width, height";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -76,6 +75,7 @@ pub struct Store {
     /// Last timestamp handed out; new ones are strictly later so that
     /// "newest first" is well defined even within one clock tick.
     last_stamp: Option<OffsetDateTime>,
+    media_dir: Option<PathBuf>,
 }
 
 impl Store {
@@ -111,7 +111,9 @@ impl Store {
                  is_secret INTEGER NOT NULL DEFAULT 0,
                  keychain_ref TEXT NULL,
                  source_app TEXT NULL,
-                 enc INTEGER NOT NULL DEFAULT 0
+                 enc INTEGER NOT NULL DEFAULT 0,
+                 kind TEXT NOT NULL DEFAULT 'text', media_path TEXT NULL,
+                 width INTEGER NULL, height INTEGER NULL
              );
              CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
         )?;
@@ -141,6 +143,17 @@ impl Store {
                  UPDATE schema_version SET version = 3;",
             )?;
         }
+        let version: i64 =
+            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if version == 3 {
+            conn.execute_batch(
+                "ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE entries ADD COLUMN media_path TEXT NULL;
+                 ALTER TABLE entries ADD COLUMN width INTEGER NULL;
+                 ALTER TABLE entries ADD COLUMN height INTEGER NULL;
+                 UPDATE schema_version SET version = 4;",
+            )?;
+        }
 
         let latest: Option<String> =
             conn.query_row("SELECT MAX(last_used_at) FROM entries", [], |r| r.get(0))?;
@@ -151,7 +164,85 @@ impl Store {
             locked: false,
             cap: HISTORY_CAP,
             last_stamp,
+            media_dir: None,
         })
+    }
+
+    pub fn set_media_dir(&mut self, path: impl Into<PathBuf>) {
+        self.media_dir = Some(path.into());
+    }
+    pub fn media_dir(&self) -> Option<&Path> {
+        self.media_dir.as_deref()
+    }
+    pub fn image_path(&self, id: i64) -> Result<PathBuf> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT media_path FROM entries WHERE id = ?1 AND kind = 'image'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        value.map(PathBuf::from).ok_or(StoreError::NotFound(id))
+    }
+
+    /// Record image metadata while the PNG stays in the media directory.
+    pub fn record_image(
+        &mut self,
+        hash: &str,
+        path: &Path,
+        width: u32,
+        height: u32,
+        source_app: Option<&str>,
+    ) -> Result<Entry> {
+        self.ensure_unlocked()?;
+        let now = self.next_stamp()?;
+        let row_hash = format!("image:{hash}");
+        let label = if source_app.is_some_and(|app| {
+            app.eq_ignore_ascii_case("screencaptureui") || app.eq_ignore_ascii_case("screenshot")
+        }) {
+            let stamp = OffsetDateTime::now_utc()
+                .format(&format_description!("[year]-[month]-[day] [hour]:[minute]"))
+                .map_err(|_| StoreError::Timestamp)?;
+            format!("Screenshot {stamp}")
+        } else {
+            format!("Image {width}×{height}")
+        };
+        let enc = i64::from(self.cipher.is_some());
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE content_hash = ?1",
+                [&row_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            let old_path: Option<String> = self
+                .conn
+                .query_row("SELECT media_path FROM entries WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            self.conn.execute("UPDATE entries SET content = '', label = ?1, last_used_at = ?2, source_app = ?3, enc = ?4, kind = 'image', media_path = ?5, width = ?6, height = ?7 WHERE id = ?8", params![self.encrypt_field(&label), now, source_app, enc, path.to_string_lossy(), width, height, id])?;
+            if let (Some(old), Some(dir)) = (old_path, self.media_dir.as_deref()) {
+                let old = PathBuf::from(old);
+                if old != path && old.starts_with(dir) {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+            id
+        } else {
+            self.conn.execute("INSERT INTO entries (content, content_hash, created_at, last_used_at, label, source_app, enc, kind, media_path, width, height) VALUES ('', ?1, ?2, ?2, ?3, ?4, ?5, 'image', ?6, ?7, ?8)", params![row_hash, now, self.encrypt_field(&label), source_app, enc, path.to_string_lossy(), width, height])?;
+            self.conn.last_insert_rowid()
+        };
+        self.get(id)
+    }
+
+    pub fn clear_images(&mut self) -> Result<Evicted> {
+        self.delete_where("kind = 'image'", &[])
     }
 
     /// Change how many entries [`Store::list`] returns for History.
@@ -248,6 +339,15 @@ impl Store {
         content: &str,
         source_app: Option<&str>,
     ) -> Result<Entry> {
+        self.record_typed_with_source_app(content, source_app, EntryKind::Text)
+    }
+
+    pub fn record_typed_with_source_app(
+        &mut self,
+        content: &str,
+        source_app: Option<&str>,
+        kind: EntryKind,
+    ) -> Result<Entry> {
         self.ensure_unlocked()?;
         let hash = content_hash(content);
         let now = self.next_stamp()?;
@@ -274,17 +374,25 @@ impl Store {
                     .map(|label| self.encrypt_field(label));
                 self.conn.execute(
                     "UPDATE entries SET content = ?1, label = ?2, enc = ?3,
-                         last_used_at = ?4, source_app = ?5 WHERE id = ?6",
-                    params![stored_content, stored_label, enc, now, source_app, id],
+                         last_used_at = ?4, source_app = ?5, kind = ?6 WHERE id = ?7",
+                    params![
+                        stored_content,
+                        stored_label,
+                        enc,
+                        now,
+                        source_app,
+                        kind_db(kind),
+                        id
+                    ],
                 )?;
                 id
             }
             None => {
                 let stored_content = self.encrypt_field(content);
                 self.conn.execute(
-                    "INSERT INTO entries (content, content_hash, created_at, last_used_at, source_app, enc)
-                     VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
-                    params![stored_content, hash, now, source_app, enc],
+                    "INSERT INTO entries (content, content_hash, created_at, last_used_at, source_app, enc, kind)
+                     VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+                    params![stored_content, hash, now, source_app, enc, kind_db(kind)],
                 )?;
                 self.conn.last_insert_rowid()
             }
@@ -447,7 +555,12 @@ impl Store {
     }
 
     pub fn delete(&mut self, id: i64) -> Result<()> {
-        self.update_one("DELETE FROM entries WHERE id = ?1", params![id], id)
+        let evicted = self.delete_where("id = ?1", &[&id])?;
+        if evicted.rows == 0 {
+            Err(StoreError::NotFound(id))
+        } else {
+            Ok(())
+        }
     }
 
     /// `Some(ref)`: mark secret, remember the keychain reference, blank the
@@ -605,8 +718,22 @@ impl Store {
             ))?
             .query_map(params, |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
+        let media_paths = tx
+            .prepare(&format!(
+                "SELECT media_path FROM entries WHERE media_path IS NOT NULL AND ({condition})"
+            ))?
+            .query_map(params, |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let rows = tx.execute(&format!("DELETE FROM entries WHERE {condition}"), params)?;
         tx.commit()?;
+        if let Some(dir) = &self.media_dir {
+            for path in media_paths {
+                let path = PathBuf::from(path);
+                if path.starts_with(dir) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         Ok(Evicted {
             rows,
             keychain_refs,
@@ -706,6 +833,15 @@ impl Store {
     }
 }
 
+fn kind_db(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Text => "text",
+        EntryKind::Link => "link",
+        EntryKind::File => "file",
+        EntryKind::Image => "image",
+    }
+}
+
 fn parse_stamp(s: &str) -> Result<OffsetDateTime> {
     time::PrimitiveDateTime::parse(s, TIMESTAMP)
         .map(|t| t.assume_utc())
@@ -738,13 +874,36 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<RawEntry> {
             position: row.get(6)?,
             is_secret: row.get(7)?,
             source_app: row.get(8)?,
-            // Media kinds are stored starting with A1 (store schema v4); until
-            // then every row is plain text with no media file.
-            kind: EntryKind::Text,
-            media_url: None,
-            width: None,
-            height: None,
+            kind: match row.get::<_, String>(10)?.as_str() {
+                "link" => EntryKind::Link,
+                "file" => EntryKind::File,
+                "image" => EntryKind::Image,
+                _ => EntryKind::Text,
+            },
+            media_url: row.get::<_, Option<String>>(11)?.map(asset_url),
+            width: row.get(12)?,
+            height: row.get(13)?,
         },
         enc: row.get(9)?,
     })
+}
+
+fn asset_url(path: String) -> String {
+    let encoded = path
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect::<String>();
+    #[cfg(target_os = "windows")]
+    {
+        format!("http://asset.localhost/{encoded}")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("asset://localhost{encoded}")
+    }
 }

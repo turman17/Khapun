@@ -11,13 +11,14 @@ use tauri_plugin_autostart::ManagerExt;
 
 use crate::crypto::Cipher;
 use crate::ipc::{
-    Entry, ListQuery, MoveDirection, PasteOutcome, PermissionKind, PermissionStatus, SecurityStats,
-    Separator, Settings, WindowLabel, HISTORY_CHANGED, SETTINGS_CHANGED,
+    Entry, EntryKind, ListQuery, MediaStats, MoveDirection, PasteOutcome, PermissionKind,
+    PermissionStatus, SecurityStats, Separator, Settings, WindowLabel, HISTORY_CHANGED,
+    SETTINGS_CHANGED,
 };
 use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
 use crate::secrets::{new_secret_key, secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
-use crate::watcher::{NewText, WatcherConfig, WatcherFlags};
+use crate::watcher::{NewClip, WatcherConfig, WatcherFlags};
 use crate::{
     hotkeys, permissions, settings, show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW,
     SETTINGS_WINDOW, WELCOME_WINDOW,
@@ -88,6 +89,7 @@ fn entry_text(store: &Store, secrets: &dyn SecretStore, id: i64) -> Result<Strin
 }
 
 /// The entries' texts (secrets resolved) joined in the given order.
+#[cfg(test)]
 fn joined_text(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -99,6 +101,22 @@ fn joined_text(
         .map(|&id| entry_text(store, secrets, id))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(paste::join(&texts, separator))
+}
+
+fn planned_entries(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    ids: &[i64],
+) -> Result<Vec<Entry>, String> {
+    ids.iter()
+        .map(|id| {
+            let mut entry = store.get(*id).map_err(to_ipc)?;
+            if entry.is_secret {
+                entry.content = entry_text(store, secrets, *id)?;
+            }
+            Ok(entry)
+        })
+        .collect()
 }
 
 /// Write our own text to the clipboard without the watcher recording it.
@@ -194,14 +212,39 @@ fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(
 pub fn record_copy(
     store: &mut Store,
     secrets: &dyn SecretStore,
-    new: NewText,
+    new: NewClip,
     cap: usize,
 ) -> Result<(), String> {
-    if new.as_secret {
+    if new.kind == EntryKind::Image {
+        if new.as_secret {
+            return Ok(());
+        }
+        let image = new
+            .image
+            .as_ref()
+            .ok_or_else(|| "clipboard image is unavailable".to_string())?;
+        let dir = store
+            .media_dir()
+            .ok_or_else(|| "media storage is unavailable".to_string())?;
+        let media = crate::media::MediaStore::new(dir).map_err(|e| e.to_string())?;
+        let (path, _) = media
+            .save_png(&image.rgba, image.width, image.height)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = store.record_image(
+            &image.hash,
+            &path,
+            image.width,
+            image.height,
+            new.source_app.as_deref(),
+        ) {
+            let _ = media.delete(&path);
+            return Err(to_ipc(err));
+        }
+    } else if new.as_secret {
         record_secret_copy(store, secrets, &new)?;
     } else {
         store
-            .record_with_source_app(&new.text, new.source_app.as_deref())
+            .record_typed_with_source_app(&new.text, new.source_app.as_deref(), new.kind)
             .map_err(to_ipc)?;
     }
     let evicted = store.evict(cap).map_err(to_ipc)?;
@@ -209,12 +252,90 @@ pub fn record_copy(
     Ok(())
 }
 
+#[tauri::command]
+pub fn media_stats(state: State<'_, AppState>) -> Result<MediaStats, String> {
+    let dir = state.data_dir.join("media");
+    crate::media::MediaStore::new(dir)
+        .and_then(|media| media.stats())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_images(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let removed = state.store()?.clear_images().map_err(to_ipc)?;
+    if removed.rows > 0 {
+        notify_changed(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_entry(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let entry = state.store()?.get(id).map_err(to_ipc)?;
+    let target = match entry.kind {
+        EntryKind::Link => entry.content,
+        EntryKind::File => entry.content.lines().next().unwrap_or_default().to_owned(),
+        _ => return Err("entry cannot be opened".into()),
+    };
+    open_target(&target)
+}
+
+#[tauri::command]
+pub fn reveal_entry(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let entry = state.store()?.get(id).map_err(to_ipc)?;
+    let target = if entry.kind == EntryKind::Image {
+        state.store()?.image_path(id).map_err(to_ipc)?
+    } else {
+        entry
+            .content
+            .lines()
+            .next()
+            .map(PathBuf::from)
+            .ok_or_else(|| "entry has no path".to_string())?
+    };
+    reveal_path(&target)
+}
+
+fn open_target(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec![target]);
+    #[cfg(target_os = "linux")]
+    let (program, args) = ("xdg-open", vec![target]);
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("cmd", vec!["/C", "start", "", target]);
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn reveal_path(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let (program, args) = (
+        "open",
+        vec!["-R".to_string(), path.to_string_lossy().into_owned()],
+    );
+    #[cfg(target_os = "linux")]
+    let (program, args) = (
+        "xdg-open",
+        vec![path.parent().unwrap_or(path).to_string_lossy().into_owned()],
+    );
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("explorer", vec![format!("/select,{}", path.display())]);
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// The keychain item first, then a row that is blank from the start, so the
 /// text never touches the database. No row without its keychain item.
 fn record_secret_copy(
     store: &mut Store,
     secrets: &dyn SecretStore,
-    new: &NewText,
+    new: &NewClip,
 ) -> Result<(), String> {
     if store.locked() {
         return Err(to_ipc(StoreError::Locked));
@@ -459,18 +580,25 @@ pub fn paste_entries(
 /// run on the main thread: it waits for the main thread to send the keys.
 fn paste_ids(app: &AppHandle, ids: &[i64], separator: Separator) -> Result<PasteOutcome, String> {
     let state = app.state::<AppState>();
-    let text = joined_text(&*state.store()?, state.secrets.as_ref(), ids, separator)?;
-
-    // Our own clipboard write must not come back as a new history entry.
-    state.flags.expect_own_write(&text);
+    let entries = planned_entries(&*state.store()?, state.secrets.as_ref(), ids)?;
+    let steps = paste::plan(&entries, separator);
+    if steps.is_empty() {
+        return Ok(PasteOutcome::CopiedOnly);
+    }
     let hidden = Cell::new(Vec::new());
     let outcome = ArboardClipboard::new()
         .and_then(|mut clipboard| {
-            paste::paste(
-                &text,
+            paste::execute_steps(
+                &steps,
                 &mut clipboard,
                 &mut MainThreadKeystrokes(app.clone()),
                 || hidden.set(hide_windows(app)),
+                |step| {
+                    if let paste::Step::Text(text) = step {
+                        state.flags.expect_own_write(text);
+                    }
+                },
+                paste::can_synthesize(),
             )
         })
         .map_err(|err| {
@@ -514,9 +642,19 @@ pub fn copy_entries(
     ids: Vec<i64>,
     separator: Separator,
 ) -> Result<(), String> {
-    let text = joined_text(&*state.store()?, state.secrets.as_ref(), &ids, separator)?;
+    let entries = planned_entries(&*state.store()?, state.secrets.as_ref(), &ids)?;
+    let steps = paste::plan(&entries, separator);
+    let Some(last) = steps.last() else {
+        return Ok(());
+    };
     let mut clipboard = ArboardClipboard::new().map_err(|err| err.to_string())?;
-    copy_text(&text, &mut clipboard, &state.flags)
+    match last {
+        paste::Step::Text(text) => copy_text(text, &mut clipboard, &state.flags),
+        paste::Step::Image(path) => {
+            state.flags.clear_own_write();
+            clipboard.set_image(path).map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -925,6 +1063,9 @@ mod tests {
             self.text = Some(s.to_string());
             Ok(())
         }
+        fn set_image(&mut self, _: &std::path::Path) -> Result<(), PasteError> {
+            Ok(())
+        }
     }
 
     /// A system clipboard that always holds the same text.
@@ -984,9 +1125,11 @@ mod tests {
         assert_eq!(secrets.get(&secret_key(secret)), Err(SecretError::NotFound));
     }
 
-    fn copied(text: &str, as_secret: bool) -> NewText {
-        NewText {
+    fn copied(text: &str, as_secret: bool) -> NewClip {
+        NewClip {
+            kind: EntryKind::Text,
             text: text.into(),
+            image: None,
             source_app: Some("Bitwarden".into()),
             as_secret,
         }

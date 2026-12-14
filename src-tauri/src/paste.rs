@@ -1,8 +1,8 @@
-use std::{thread, time::Duration};
+use std::{path::PathBuf, thread, time::Duration};
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-use crate::ipc::{PasteOutcome, Separator};
+use crate::ipc::{Entry, EntryKind, PasteOutcome, Separator};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PasteError {
@@ -24,6 +24,7 @@ pub fn join(texts: &[String], sep: Separator) -> String {
 
 pub trait Clipboard {
     fn set_text(&mut self, s: &str) -> Result<(), PasteError>;
+    fn set_image(&mut self, path: &std::path::Path) -> Result<(), PasteError>;
 }
 
 pub struct ArboardClipboard(arboard::Clipboard);
@@ -40,6 +41,113 @@ impl Clipboard for ArboardClipboard {
     fn set_text(&mut self, s: &str) -> Result<(), PasteError> {
         self.0.set_text(s).map_err(|_| PasteError::Clipboard)
     }
+    fn set_image(&mut self, path: &std::path::Path) -> Result<(), PasteError> {
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            std::fs::File::open(path).map_err(|_| PasteError::Clipboard)?,
+        ));
+        let mut reader = decoder.read_info().map_err(|_| PasteError::Clipboard)?;
+        let mut data = vec![0; reader.output_buffer_size().ok_or(PasteError::Clipboard)?];
+        let info = reader
+            .next_frame(&mut data)
+            .map_err(|_| PasteError::Clipboard)?;
+        self.0
+            .set_image(arboard::ImageData {
+                width: info.width as usize,
+                height: info.height as usize,
+                bytes: std::borrow::Cow::Owned(data[..info.buffer_size()].to_vec()),
+            })
+            .map_err(|_| PasteError::Clipboard)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Text(String),
+    Image(PathBuf),
+}
+
+pub fn plan(entries: &[Entry], separator: Separator) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut texts = Vec::new();
+    let flush = |texts: &mut Vec<String>, steps: &mut Vec<Step>| {
+        if !texts.is_empty() {
+            steps.push(Step::Text(join(texts, separator)));
+            texts.clear();
+        }
+    };
+    for entry in entries {
+        if entry.kind == EntryKind::Image {
+            flush(&mut texts, &mut steps);
+            if let Some(path) = entry.media_url.as_deref().and_then(asset_path) {
+                steps.push(Step::Image(path));
+            }
+        } else {
+            texts.push(entry.content.clone());
+        }
+    }
+    flush(&mut texts, &mut steps);
+    steps
+}
+
+pub fn execute_steps(
+    steps: &[Step],
+    clipboard: &mut dyn Clipboard,
+    keys: &mut dyn Keystrokes,
+    mut before_keys: impl FnMut(),
+    mut own_write: impl FnMut(&Step),
+    can_paste: bool,
+) -> Result<PasteOutcome, PasteError> {
+    let mut outcome = if can_paste {
+        PasteOutcome::Pasted
+    } else {
+        PasteOutcome::CopiedOnly
+    };
+    for (index, step) in steps.iter().enumerate() {
+        own_write(step);
+        match step {
+            Step::Text(text) => clipboard.set_text(text)?,
+            Step::Image(path) => clipboard.set_image(path)?,
+        }
+        if can_paste {
+            if index == 0 {
+                before_keys();
+            }
+            thread::sleep(Duration::from_millis(150));
+            if keys.paste_shortcut().is_err() {
+                outcome = PasteOutcome::CopiedOnly;
+                break;
+            }
+        }
+        if index + 1 < steps.len() {
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Ok(outcome)
+}
+
+fn asset_path(url: &str) -> Option<PathBuf> {
+    let path = url
+        .strip_prefix("asset://localhost")
+        .or_else(|| url.strip_prefix("http://asset.localhost/"))?;
+    Some(PathBuf::from(percent_decode(path)?))
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(
+                u8::from_str_radix(std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?, 16).ok()?,
+            );
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub trait Keystrokes {
@@ -116,7 +224,7 @@ fn paste_with_capability(
         return Ok(PasteOutcome::CopiedOnly);
     }
     before_keys();
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(150));
     // The text is already on the clipboard, so the user can still paste it.
     match keys.paste_shortcut() {
         Ok(()) => Ok(PasteOutcome::Pasted),
@@ -138,6 +246,24 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn entry(kind: EntryKind, content: &str, media_url: Option<&str>) -> Entry {
+        Entry {
+            id: 1,
+            content: content.into(),
+            created_at: String::new(),
+            last_used_at: String::new(),
+            is_favorite: false,
+            label: None,
+            position: None,
+            is_secret: false,
+            source_app: None,
+            kind,
+            media_url: media_url.map(str::to_owned),
+            width: None,
+            height: None,
+        }
+    }
+
     #[test]
     fn joins_texts_with_each_separator() {
         let texts = vec!["one".to_string(), "two".to_string(), "three".to_string()];
@@ -147,12 +273,35 @@ mod tests {
         assert_eq!(join(&texts, Separator::None), "onetwothree");
     }
 
+    #[test]
+    fn mixed_plan_joins_consecutive_text_and_keeps_each_image_as_a_step() {
+        let entries = vec![
+            entry(EntryKind::Text, "one", None),
+            entry(EntryKind::Link, "https://example.com", None),
+            entry(EntryKind::Image, "", Some("asset://localhost/tmp/a.png")),
+            entry(EntryKind::File, "/tmp/a", None),
+            entry(EntryKind::Image, "", Some("asset://localhost/tmp/b.png")),
+        ];
+        assert_eq!(
+            plan(&entries, Separator::Newline),
+            vec![
+                Step::Text("one\nhttps://example.com".into()),
+                Step::Image(PathBuf::from("/tmp/a.png")),
+                Step::Text("/tmp/a".into()),
+                Step::Image(PathBuf::from("/tmp/b.png")),
+            ]
+        );
+    }
+
     #[derive(Default)]
     struct FakeClipboard(Option<String>);
 
     impl Clipboard for FakeClipboard {
         fn set_text(&mut self, text: &str) -> Result<(), PasteError> {
             self.0 = Some(text.to_string());
+            Ok(())
+        }
+        fn set_image(&mut self, _: &std::path::Path) -> Result<(), PasteError> {
             Ok(())
         }
     }

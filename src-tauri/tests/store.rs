@@ -462,10 +462,45 @@ fn migrates_version_two_database_to_encryption_column() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert_eq!(enc_default, "0");
     drop(conn);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn image_rows_keep_metadata_and_delete_png_on_eviction_and_clear() {
+    let dir = std::env::temp_dir().join(format!("khapun-store-media-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.set_media_dir(&dir);
+    store.set_cap(1);
+    let first_path = dir.join("first.png");
+    std::fs::write(&first_path, b"png").unwrap();
+    let first = store
+        .record_image("first-hash", &first_path, 12, 8, None)
+        .unwrap();
+    assert_eq!(first.kind, khapun_lib::ipc::EntryKind::Image);
+    assert_eq!((first.width, first.height), (Some(12), Some(8)));
+    assert!(first.media_url.is_some());
+
+    let second_path = dir.join("second.png");
+    std::fs::write(&second_path, b"png").unwrap();
+    store
+        .record_image("second-hash", &second_path, 4, 3, Some("Screenshot"))
+        .unwrap();
+    store.evict(1).unwrap();
+    assert!(!first_path.exists());
+    assert!(second_path.exists());
+    assert!(store
+        .get(2)
+        .unwrap()
+        .label
+        .unwrap()
+        .starts_with("Screenshot "));
+    store.clear_images().unwrap();
+    assert!(!second_path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
