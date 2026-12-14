@@ -12,19 +12,20 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
 use time::{format_description::FormatItem, macros::format_description, OffsetDateTime};
 
+use crate::crypto::{Cipher, CryptoError};
 use crate::ipc::{Entry, ListQuery, MoveDirection};
 
 /// Default number of entries shown in (and kept by) History.
 pub const HISTORY_CAP: usize = 500;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// RFC 3339 in UTC with fixed-width nanoseconds, so text order equals time order.
 const TIMESTAMP: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z");
 
 const COLUMNS: &str =
-    "id, content, created_at, last_used_at, is_favorite, label, position, is_secret, source_app";
+    "id, content, created_at, last_used_at, is_favorite, label, position, is_secret, source_app, enc";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -38,6 +39,8 @@ pub enum StoreError {
     Timestamp,
     #[error("another favorite already has this text; remove it first")]
     DuplicateFavorite,
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -52,6 +55,7 @@ pub fn content_hash(content: &str) -> String {
 
 pub struct Store {
     conn: Connection,
+    cipher: Option<Cipher>,
     /// Last timestamp handed out; new ones are strictly later so that
     /// "newest first" is well defined even within one clock tick.
     last_stamp: Option<OffsetDateTime>,
@@ -59,19 +63,23 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        Self::init(Connection::open(path)?, None)
+    }
+
+    pub fn open_with_cipher(path: impl AsRef<Path>, cipher: Option<Cipher>) -> Result<Self> {
+        Self::init(Connection::open(path)?, cipher)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
     /// Initialize a store from an existing SQLite connection.
     pub fn from_connection(conn: Connection) -> Result<Self> {
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, cipher: Option<Cipher>) -> Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS entries (
@@ -85,7 +93,8 @@ impl Store {
                  position INTEGER NULL,
                  is_secret INTEGER NOT NULL DEFAULT 0,
                  keychain_ref TEXT NULL,
-                 source_app TEXT NULL
+                 source_app TEXT NULL,
+                 enc INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
         )?;
@@ -107,11 +116,23 @@ impl Store {
             }
             Some(_) => {}
         }
+        let version: i64 =
+            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if version == 2 {
+            conn.execute_batch(
+                "ALTER TABLE entries ADD COLUMN enc INTEGER NOT NULL DEFAULT 0;
+                 UPDATE schema_version SET version = 3;",
+            )?;
+        }
 
         let latest: Option<String> =
             conn.query_row("SELECT MAX(last_used_at) FROM entries", [], |r| r.get(0))?;
         let last_stamp = latest.map(|s| parse_stamp(&s)).transpose()?;
-        Ok(Self { conn, last_stamp })
+        Ok(Self {
+            conn,
+            cipher,
+            last_stamp,
+        })
     }
 
     /// Insert `content`, or bump the existing identical entry to the top.
@@ -136,19 +157,32 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let enc = i64::from(self.cipher.is_some());
         let id = match existing {
             Some(id) => {
+                let entry = self.get(id)?;
+                let stored_content = if entry.is_secret {
+                    String::new()
+                } else {
+                    self.encrypt_field(&entry.content)
+                };
+                let stored_label = entry
+                    .label
+                    .as_deref()
+                    .map(|label| self.encrypt_field(label));
                 self.conn.execute(
-                    "UPDATE entries SET last_used_at = ?1, source_app = ?2 WHERE id = ?3",
-                    params![now, source_app, id],
+                    "UPDATE entries SET content = ?1, label = ?2, enc = ?3,
+                         last_used_at = ?4, source_app = ?5 WHERE id = ?6",
+                    params![stored_content, stored_label, enc, now, source_app, id],
                 )?;
                 id
             }
             None => {
+                let stored_content = self.encrypt_field(content);
                 self.conn.execute(
-                    "INSERT INTO entries (content, content_hash, created_at, last_used_at, source_app)
-                     VALUES (?1, ?2, ?3, ?3, ?4)",
-                    params![content, hash, now, source_app],
+                    "INSERT INTO entries (content, content_hash, created_at, last_used_at, source_app, enc)
+                     VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+                    params![stored_content, hash, now, source_app, enc],
                 )?;
                 self.conn.last_insert_rowid()
             }
@@ -157,14 +191,16 @@ impl Store {
     }
 
     pub fn get(&self, id: i64) -> Result<Entry> {
-        self.conn
+        let raw = self
+            .conn
             .query_row(
                 &format!("SELECT {COLUMNS} FROM entries WHERE id = ?1"),
                 [id],
                 row_to_entry,
             )
             .optional()?
-            .ok_or(StoreError::NotFound(id))
+            .ok_or(StoreError::NotFound(id))?;
+        self.decode_entry(raw)
     }
 
     /// History (newest first, capped) or Favorites (manual order), filtered by
@@ -188,7 +224,7 @@ impl Store {
         };
         let mut out = Vec::new();
         for entry in rows {
-            let entry = entry?;
+            let entry = self.decode_entry(entry?)?;
             if needle.is_empty() || matches(&entry, &needle) {
                 out.push(entry);
                 if out.len() == limit {
@@ -220,10 +256,22 @@ impl Store {
 
     /// Set the label; blank clears it.
     pub fn set_label(&mut self, id: i64, label: Option<&str>) -> Result<Entry> {
+        let entry = self.get(id)?;
         let label = label.map(str::trim).filter(|l| !l.is_empty());
+        let stored_label = label.map(|value| self.encrypt_field(value));
+        let stored_content = if entry.is_secret {
+            String::new()
+        } else {
+            self.encrypt_field(&entry.content)
+        };
         self.update_one(
-            "UPDATE entries SET label = ?1 WHERE id = ?2",
-            params![label, id],
+            "UPDATE entries SET content = ?1, label = ?2, enc = ?3 WHERE id = ?4",
+            params![
+                stored_content,
+                stored_label,
+                i64::from(self.cipher.is_some()),
+                id
+            ],
             id,
         )?;
         self.get(id)
@@ -280,19 +328,29 @@ impl Store {
     /// content. `None`: clear the secret flag and reference; the caller then
     /// restores the content with [`Store::set_content`].
     pub fn set_secret_ref(&mut self, id: i64, keychain_ref: Option<String>) -> Result<Entry> {
+        let entry = self.get(id)?;
+        let stored_label = entry
+            .label
+            .as_deref()
+            .map(|label| self.encrypt_field(label));
+        let enc = i64::from(self.cipher.is_some());
         match keychain_ref {
-            Some(r) => self.update_one(
-                "UPDATE entries SET is_secret = 1, keychain_ref = ?1, content = '',
-                     content_hash = 'secret:' || id
-                 WHERE id = ?2",
-                params![r, id],
-                id,
-            )?,
-            None => self.update_one(
-                "UPDATE entries SET is_secret = 0, keychain_ref = NULL WHERE id = ?1",
-                params![id],
-                id,
-            )?,
+            Some(r) => {
+                self.update_one(
+                    "UPDATE entries SET is_secret = 1, keychain_ref = ?1, content = '',
+                         content_hash = 'secret:' || id, label = ?2, enc = ?3 WHERE id = ?4",
+                    params![r, stored_label, enc, id],
+                    id,
+                )?;
+            }
+            None => {
+                self.update_one(
+                    "UPDATE entries SET is_secret = 0, keychain_ref = NULL, label = ?1, enc = ?2
+                     WHERE id = ?3",
+                    params![stored_label, enc, id],
+                    id,
+                )?;
+            }
         }
         self.get(id)
     }
@@ -312,9 +370,22 @@ impl Store {
     /// Replace the content of a non-secret entry (used when a secret is made
     /// plain again).
     pub fn set_content(&mut self, id: i64, content: &str) -> Result<Entry> {
+        let entry = self.get(id)?;
+        let stored_content = self.encrypt_field(content);
+        let stored_label = entry
+            .label
+            .as_deref()
+            .map(|label| self.encrypt_field(label));
         self.update_one(
-            "UPDATE entries SET content = ?1, content_hash = ?2 WHERE id = ?3 AND is_secret = 0",
-            params![content, content_hash(content), id],
+            "UPDATE entries SET content = ?1, label = ?2, content_hash = ?3, enc = ?4
+             WHERE id = ?5 AND is_secret = 0",
+            params![
+                stored_content,
+                stored_label,
+                content_hash(content),
+                i64::from(self.cipher.is_some()),
+                id
+            ],
             id,
         )?;
         self.get(id)
@@ -325,6 +396,12 @@ impl Store {
     /// a favorite duplicate is an error and leaves the secret untouched.
     pub fn restore_plain(&mut self, id: i64, content: &str) -> Result<Entry> {
         let hash = content_hash(content);
+        let current = self.get(id)?;
+        let stored_content = self.encrypt_field(content);
+        let stored_label = current
+            .label
+            .as_deref()
+            .map(|label| self.encrypt_field(label));
         let tx = self.conn.transaction()?;
         let duplicate: Option<(i64, bool)> = tx
             .query_row(
@@ -341,9 +418,15 @@ impl Store {
             None => {}
         }
         let updated = tx.execute(
-            "UPDATE entries SET content = ?1, content_hash = ?2, is_secret = 0, keychain_ref = NULL
-             WHERE id = ?3 AND is_secret = 1",
-            params![content, hash, id],
+            "UPDATE entries SET content = ?1, label = ?2, content_hash = ?3, is_secret = 0,
+                 keychain_ref = NULL, enc = ?4 WHERE id = ?5 AND is_secret = 1",
+            params![
+                stored_content,
+                stored_label,
+                hash,
+                i64::from(self.cipher.is_some()),
+                id
+            ],
         )?;
         if updated == 0 {
             return Err(StoreError::NotFound(id));
@@ -372,6 +455,89 @@ impl Store {
              )",
             [cap],
         )?)
+    }
+
+    /// Delete non-favorite entries created before the retention cutoff.
+    pub fn evict_older_than(&mut self, days: u32) -> Result<usize> {
+        let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(i64::from(days)))
+            .format(TIMESTAMP)
+            .map_err(|_| StoreError::Timestamp)?;
+        Ok(self.conn.execute(
+            "DELETE FROM entries WHERE is_favorite = 0 AND created_at < ?1",
+            [cutoff],
+        )?)
+    }
+
+    /// Rewrite every row between plaintext and encrypted form atomically.
+    pub fn set_encryption(&mut self, on: bool, cipher: Cipher) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut stmt = tx.prepare("SELECT id, content, label, is_secret, enc FROM entries")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })?;
+        let mut values = Vec::new();
+        for row in rows {
+            values.push(row?);
+        }
+        drop(stmt);
+        for (id, content, label, is_secret, encrypted) in values {
+            if encrypted == on {
+                continue;
+            }
+            let content = if is_secret {
+                String::new()
+            } else if encrypted {
+                cipher.decrypt(&content)?
+            } else {
+                content
+            };
+            let label = match (label, encrypted) {
+                (Some(value), true) => Some(cipher.decrypt(&value)?),
+                (value, false) => value,
+                (None, true) => None,
+            };
+            let content = if on && !is_secret {
+                cipher.encrypt(&content)
+            } else {
+                content
+            };
+            let label = label.map(|value| if on { cipher.encrypt(&value) } else { value });
+            tx.execute(
+                "UPDATE entries SET content = ?1, label = ?2, enc = ?3 WHERE id = ?4",
+                params![content, label, on, id],
+            )?;
+        }
+        tx.commit()?;
+        self.cipher = on.then_some(cipher);
+        Ok(())
+    }
+
+    fn encrypt_field(&self, value: &str) -> String {
+        self.cipher
+            .as_ref()
+            .map_or_else(|| value.to_owned(), |cipher| cipher.encrypt(value))
+    }
+
+    fn decode_entry(&self, raw: RawEntry) -> Result<Entry> {
+        let mut entry = raw.entry;
+        if raw.enc {
+            let cipher = self.cipher.as_ref().ok_or(CryptoError::InvalidCiphertext)?;
+            if !entry.is_secret {
+                entry.content = cipher.decrypt(&entry.content)?;
+            }
+            entry.label = entry
+                .label
+                .as_deref()
+                .map(|label| cipher.decrypt(label))
+                .transpose()?;
+        }
+        Ok(entry)
     }
 
     fn update_one(&self, sql: &str, params: impl rusqlite::Params, id: i64) -> Result<()> {
@@ -408,16 +574,24 @@ fn matches(entry: &Entry, needle: &str) -> bool {
     in_label || in_content
 }
 
-fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
-    Ok(Entry {
-        id: row.get(0)?,
-        content: row.get(1)?,
-        created_at: row.get(2)?,
-        last_used_at: row.get(3)?,
-        is_favorite: row.get(4)?,
-        label: row.get(5)?,
-        position: row.get(6)?,
-        is_secret: row.get(7)?,
-        source_app: row.get(8)?,
+struct RawEntry {
+    entry: Entry,
+    enc: bool,
+}
+
+fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<RawEntry> {
+    Ok(RawEntry {
+        entry: Entry {
+            id: row.get(0)?,
+            content: row.get(1)?,
+            created_at: row.get(2)?,
+            last_used_at: row.get(3)?,
+            is_favorite: row.get(4)?,
+            label: row.get(5)?,
+            position: row.get(6)?,
+            is_secret: row.get(7)?,
+            source_app: row.get(8)?,
+        },
+        enc: row.get(9)?,
     })
 }

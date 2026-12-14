@@ -271,3 +271,223 @@ fn reopening_a_file_keeps_entries_and_order() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn temp_db(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "khapun-{name}-{}-{}.db",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ))
+}
+
+fn test_cipher() -> khapun_lib::crypto::Cipher {
+    use khapun_lib::secrets::InMemorySecretStore;
+    khapun_lib::crypto::Cipher::from_secret_store(&InMemorySecretStore::default()).unwrap()
+}
+
+#[test]
+fn encryption_round_trips_content_and_label_and_searches_decrypted_values() {
+    let path = temp_db("encrypted-round-trip");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    let entry = store.record("private clipboard text").unwrap();
+    store.set_label(entry.id, Some("Private label")).unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    let (content, label, enc): (String, String, i64) = disk
+        .query_row(
+            "SELECT content, label, enc FROM entries WHERE id = ?1",
+            [entry.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(!content.contains("private clipboard text"));
+    assert!(!label.contains("Private label"));
+    assert_eq!(enc, 1);
+    drop(disk);
+    drop(store);
+
+    let store = Store::open_with_cipher(&path, Some(cipher)).unwrap();
+    assert_eq!(
+        contents(&store, &history("private")),
+        ["private clipboard text"]
+    );
+    assert_eq!(
+        contents(&store, &history("private label")),
+        ["private clipboard text"]
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn wrong_encryption_key_returns_a_clean_store_error() {
+    let path = temp_db("wrong-key");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    store.record("private").unwrap();
+    store.set_encryption(true, cipher).unwrap();
+    drop(store);
+
+    let wrong_key = test_cipher();
+    let store = Store::open_with_cipher(&path, Some(wrong_key)).unwrap();
+    assert!(matches!(
+        store.list(&history("")),
+        Err(StoreError::Crypto(_))
+    ));
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn mixed_encrypted_and_plain_rows_are_readable() {
+    let path = temp_db("mixed-encryption");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    let legacy = store.record("legacy plaintext").unwrap();
+    let _encrypted = store.record("encrypted value").unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+    drop(store);
+
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    disk.execute(
+        "UPDATE entries SET content = 'legacy plaintext', enc = 0 WHERE id = ?1",
+        [legacy.id],
+    )
+    .unwrap();
+    drop(disk);
+
+    let store = Store::open_with_cipher(&path, Some(cipher)).unwrap();
+    assert_eq!(
+        contents(&store, &history("")),
+        ["encrypted value", "legacy plaintext"]
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn encryption_can_be_enabled_and_disabled() {
+    let path = temp_db("toggle-encryption");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    let entry = store.record("toggle value").unwrap();
+    store.set_label(entry.id, Some("toggle label")).unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+    assert_eq!(store.get(entry.id).unwrap().content, "toggle value");
+    store.set_encryption(false, cipher).unwrap();
+    assert_eq!(
+        store.get(entry.id).unwrap().label.as_deref(),
+        Some("toggle label")
+    );
+
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    let (content, label, enc): (String, String, i64) = disk
+        .query_row(
+            "SELECT content, label, enc FROM entries WHERE id = ?1",
+            [entry.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (content.as_str(), label.as_str(), enc),
+        ("toggle value", "toggle label", 0)
+    );
+    drop(disk);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn secret_rows_keep_blank_content_when_history_is_encrypted() {
+    let path = temp_db("secret-encrypted");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    let secret = store.record("password").unwrap();
+    store
+        .set_secret_ref(secret.id, Some("khapun:1".into()))
+        .unwrap();
+    store.set_label(secret.id, Some("Account")).unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    let (content, enc): (String, i64) = disk
+        .query_row(
+            "SELECT content, enc FROM entries WHERE id = ?1",
+            [secret.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(content, "");
+    assert_eq!(enc, 1);
+    drop(disk);
+    assert_eq!(
+        store.get(secret.id).unwrap().label.as_deref(),
+        Some("Account")
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn migrates_version_two_database_to_encryption_column() {
+    let path = temp_db("migration-v2");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+         INSERT INTO schema_version VALUES (2);
+         CREATE TABLE entries (
+             id INTEGER PRIMARY KEY, content TEXT NOT NULL, content_hash TEXT NOT NULL UNIQUE,
+             created_at TEXT NOT NULL, last_used_at TEXT NOT NULL,
+             is_favorite INTEGER NOT NULL DEFAULT 0, label TEXT NULL, position INTEGER NULL,
+             is_secret INTEGER NOT NULL DEFAULT 0, keychain_ref TEXT NULL, source_app TEXT NULL
+         );
+         INSERT INTO entries (content, content_hash, created_at, last_used_at)
+         VALUES ('legacy v2 row', 'legacy-hash',
+                 '2020-01-01T00:00:00.000000000Z', '2020-01-01T00:00:00.000000000Z');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.get(1).unwrap().content, "legacy v2 row");
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let (version, enc_default): (i64, String) = conn
+        .query_row(
+            "SELECT (SELECT MAX(version) FROM schema_version),
+                    (SELECT dflt_value FROM pragma_table_info('entries') WHERE name = 'enc')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(version, 3);
+    assert_eq!(enc_default, "0");
+    drop(conn);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn retention_eviction_keeps_favorites() {
+    let path = temp_db("retention");
+    let mut store = Store::open(&path).unwrap();
+    let favorite = store.record("favorite").unwrap();
+    store.toggle_favorite(favorite.id).unwrap();
+    store.record("old history").unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE entries SET created_at = '2000-01-01T00:00:00.000000000Z'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.evict_older_than(30).unwrap(), 1);
+    assert_eq!(contents(&store, &history("")), ["favorite"]);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
