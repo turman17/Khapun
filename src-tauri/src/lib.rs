@@ -96,6 +96,8 @@ fn open_store(
 ) -> Result<Store, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let mut store = Store::open(dir.join("khapun.db"))?;
+    store.set_media_dir(dir.join("media"));
+    std::fs::create_dir_all(dir.join("media"))?;
     store.set_cap(settings.history_cap as usize);
     if settings.onboarded || store.has_encrypted_rows()? {
         // Also encrypts rows from before encryption existed, or decrypts
@@ -171,6 +173,10 @@ pub fn run() {
             commands::set_encryption,
             commands::paste_last,
             commands::open_window,
+            commands::open_entry,
+            commands::reveal_entry,
+            commands::media_stats,
+            commands::clear_images,
         ])
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu.

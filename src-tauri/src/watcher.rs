@@ -7,13 +7,27 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::classify::{self, Classification};
 use crate::clipboard_meta::{ClipboardMeta, Concealment, OsClipboardMeta};
+use crate::ipc::EntryKind;
 use crate::store::content_hash;
+use sha2::{Digest, Sha256};
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub trait ClipboardSource {
     fn read_text(&mut self) -> Option<String>;
+    fn read_image(&mut self) -> Option<ImageData> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageData {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub hash: String,
 }
 
 pub struct ArboardSource(arboard::Clipboard);
@@ -27,6 +41,19 @@ impl ArboardSource {
 impl ClipboardSource for ArboardSource {
     fn read_text(&mut self) -> Option<String> {
         self.0.get_text().ok()
+    }
+    fn read_image(&mut self) -> Option<ImageData> {
+        let image = self.0.get_image().ok()?;
+        let hash = Sha256::digest(image.bytes.as_ref())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Some(ImageData {
+            rgba: image.bytes.into_owned(),
+            width: image.width as u32,
+            height: image.height as u32,
+            hash,
+        })
     }
 }
 
@@ -99,8 +126,10 @@ impl WatcherFlags {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct NewText {
+pub struct NewClip {
+    pub kind: EntryKind,
     pub text: String,
+    pub image: Option<ImageData>,
     pub source_app: Option<String>,
     pub as_secret: bool,
 }
@@ -109,6 +138,8 @@ pub struct Watcher {
     flags: Arc<WatcherFlags>,
     last_blocked_token: Option<u64>,
     blocked_without_token: bool,
+    last_change_token: Option<u64>,
+    last_image_hash: Option<String>,
 }
 
 impl Watcher {
@@ -117,6 +148,8 @@ impl Watcher {
             flags,
             last_blocked_token: None,
             blocked_without_token: false,
+            last_change_token: None,
+            last_image_hash: None,
         }
     }
 
@@ -142,6 +175,7 @@ impl Watcher {
         if concealed == Concealment::Unknown {
             return false;
         }
+        self.last_change_token = meta.change_token();
         if concealed == Concealment::Concealed
             || (source_app.is_some_and(|app| is_ignored_app(&config.ignored_apps, app))
                 && !config.ignored_as_secret)
@@ -152,6 +186,9 @@ impl Watcher {
         }
         self.clear_blocked_marker();
         *last_hash = source.read_text().map(|text| content_hash(&text));
+        if last_hash.is_none() {
+            self.last_image_hash = source.read_image().map(|image| image.hash);
+        }
         true
     }
 
@@ -172,7 +209,14 @@ impl Watcher {
         meta: &dyn ClipboardMeta,
         source_app: Option<String>,
         last_hash: &mut Option<String>,
-    ) -> Option<NewText> {
+    ) -> Option<NewClip> {
+        let token = meta.change_token();
+        if token.is_some() && token == self.last_change_token {
+            return None;
+        }
+        if token.is_some() {
+            self.last_change_token = token;
+        }
         let config = self.flags.config();
         if config.honour_concealed {
             match meta.concealed() {
@@ -197,10 +241,24 @@ impl Watcher {
             return None;
         }
         self.clear_blocked_marker();
-        let Some(text) = source.read_text() else {
+        let Some(text) = source.read_text().filter(|text| !text.trim().is_empty()) else {
             *last_hash = None;
-            return None;
+            let image = source.read_image()?;
+            if self.last_image_hash.as_deref() == Some(&image.hash)
+                || self.flags.paused.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            self.last_image_hash = Some(image.hash.clone());
+            return Some(NewClip {
+                kind: EntryKind::Image,
+                text: String::new(),
+                image: Some(image),
+                source_app,
+                as_secret: ignored && config.ignored_as_secret,
+            });
         };
+        self.last_image_hash = None;
         let hash = content_hash(&text);
         let mut own_write = self.flags.lock_own_write();
         if last_hash.as_deref() == Some(hash.as_str()) {
@@ -217,8 +275,15 @@ impl Watcher {
         if self.flags.paused.load(Ordering::SeqCst) || text.trim().is_empty() {
             return None;
         }
-        Some(NewText {
+        let kind = match classify::classify(&text) {
+            Classification::Text => EntryKind::Text,
+            Classification::Link(_) => EntryKind::Link,
+            Classification::File(_) => EntryKind::File,
+        };
+        Some(NewClip {
+            kind,
             text,
+            image: None,
             source_app,
             as_secret: ignored && config.ignored_as_secret,
         })
@@ -287,7 +352,7 @@ pub fn spawn(
 /// Spawn a watcher that preserves the secret marker for the storage caller.
 pub fn spawn_with_new_text(
     flags: Arc<WatcherFlags>,
-    on_new: impl Fn(NewText) + Send + 'static,
+    on_new: impl Fn(NewClip) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("khapun-watcher".into())
@@ -379,7 +444,7 @@ mod tests {
         src: &mut FakeSource,
         app: Option<&str>,
         last: &mut Option<String>,
-    ) -> Option<NewText> {
+    ) -> Option<NewClip> {
         watcher.poll_once_with(src, &PLAIN, app.map(str::to_owned), last)
     }
 
@@ -665,5 +730,34 @@ mod tests {
             src.copy(value);
             assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         }
+    }
+
+    #[test]
+    fn image_clipboard_is_recorded_once_after_text_probe_fails() {
+        struct ImageSource(Option<ImageData>);
+        impl ClipboardSource for ImageSource {
+            fn read_text(&mut self) -> Option<String> {
+                None
+            }
+            fn read_image(&mut self) -> Option<ImageData> {
+                self.0.clone()
+            }
+        }
+        let (_, mut watcher, _, mut last) = setup();
+        let image = ImageData {
+            rgba: vec![1, 2, 3, 4],
+            width: 1,
+            height: 1,
+            hash: "hash".into(),
+        };
+        let mut source = ImageSource(Some(image));
+        let first = watcher
+            .poll_once_with(&mut source, &PLAIN, Some("Preview".into()), &mut last)
+            .unwrap();
+        assert_eq!(first.kind, EntryKind::Image);
+        assert_eq!(first.image.as_ref().unwrap().width, 1);
+        assert!(watcher
+            .poll_once_with(&mut source, &PLAIN, Some("Preview".into()), &mut last)
+            .is_none());
     }
 }
