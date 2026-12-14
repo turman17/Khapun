@@ -2,8 +2,17 @@
 // browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
 // makes paste report "copiedOnly". Not shared between the two pages.
 // `mockSettingsApi()` backs the Welcome and Settings pages the same way;
-// `?ax=denied` reports Accessibility as not granted.
-import { DEFAULT_SETTINGS, type Entry, type PermissionStatus, type Separator, type Settings, type SettingsApi } from "./ipc";
+// `?ax=denied` reports Accessibility as not granted. `?locked=1` makes the
+// history locked (list and security stats reject with "history-locked").
+import {
+  DEFAULT_SETTINGS,
+  HISTORY_LOCKED,
+  type Entry,
+  type PermissionStatus,
+  type Separator,
+  type Settings,
+  type SettingsApi,
+} from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -79,6 +88,8 @@ export function mockApi(): Api {
 
   return {
     listEntries({ filter, favoritesOnly }) {
+      // Tauri rejects with the command's error string.
+      if (params.get("locked") === "1") return Promise.reject(HISTORY_LOCKED);
       const q = filter.trim().toLowerCase();
       const base = favoritesOnly ? favorites() : entries;
       return copy(base.filter((e) => q === "" || (!e.isSecret && e.content.toLowerCase().includes(q))));
@@ -172,7 +183,9 @@ export function mockApi(): Api {
 export function mockSettingsApi(): SettingsApi {
   const params = new URLSearchParams(location.search);
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
-  const stats = { blockedCopies: 12, encrypted: settings.encryptHistory };
+  const stats = { blockedCopies: 12, encrypted: settings.encryptHistory, locked: params.get("locked") === "1" };
+  const settingsListeners = new Set<(s: Settings) => void>();
+  const settingsChanged = (): void => settingsListeners.forEach((h) => h(structuredClone(settings)));
   const permissions: PermissionStatus[] = [
     {
       kind: "accessibility",
@@ -193,8 +206,9 @@ export function mockSettingsApi(): SettingsApi {
       if (next.historyCap < 100 || next.historyCap > 2000) {
         return Promise.reject(new Error("History size must be between 100 and 2000"));
       }
-      settings = structuredClone(next);
-      stats.encrypted = settings.encryptHistory;
+      // Like Rust: only setEncryption changes encryptHistory.
+      settings = { ...structuredClone(next), encryptHistory: settings.encryptHistory };
+      settingsChanged();
       return copy(settings);
     },
     permissionStatus: () => copy(permissions),
@@ -205,13 +219,25 @@ export function mockSettingsApi(): SettingsApi {
     },
     completeOnboarding() {
       settings.onboarded = true;
+      settingsChanged();
       return log("complete onboarding");
     },
     clearHistory: () => log("clear history"),
-    securityStats: () => copy(stats),
+    resetHistory() {
+      stats.locked = false;
+      stats.encrypted = settings.encryptHistory;
+      return log("reset history");
+    },
+    onSettingsChanged(handler) {
+      settingsListeners.add(handler);
+      return Promise.resolve(() => settingsListeners.delete(handler));
+    },
+    securityStats: () => (stats.locked ? Promise.reject(HISTORY_LOCKED) : copy(stats)),
     setEncryption(enabled) {
+      if (stats.locked) return Promise.reject(HISTORY_LOCKED);
       settings.encryptHistory = enabled;
       stats.encrypted = enabled;
+      settingsChanged();
       return copy(stats);
     },
     pasteLast: () => log("paste last"),

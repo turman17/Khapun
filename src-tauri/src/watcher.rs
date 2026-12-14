@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::clipboard_meta::{ClipboardMeta, OsClipboardMeta};
+use crate::clipboard_meta::{ClipboardMeta, Concealment, OsClipboardMeta};
 use crate::store::content_hash;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -122,27 +122,37 @@ impl Watcher {
 
     /// Remember what is on the clipboard at launch so it is not recorded.
     pub fn prime(&mut self, source: &mut dyn ClipboardSource, last_hash: &mut Option<String>) {
-        self.prime_with(source, &Unconcealed, None, last_hash);
+        let _ = self.prime_with(source, &Unconcealed, None, last_hash);
     }
 
+    /// `false` when the concealed check could not run; call again next tick.
     pub fn prime_with(
         &mut self,
         source: &mut dyn ClipboardSource,
         meta: &dyn ClipboardMeta,
         source_app: Option<&str>,
         last_hash: &mut Option<String>,
-    ) {
+    ) -> bool {
         let config = self.flags.config();
-        if (config.honour_concealed && meta.concealed())
+        let concealed = if config.honour_concealed {
+            meta.concealed()
+        } else {
+            Concealment::Plain
+        };
+        if concealed == Concealment::Unknown {
+            return false;
+        }
+        if concealed == Concealment::Concealed
             || (source_app.is_some_and(|app| is_ignored_app(&config.ignored_apps, app))
                 && !config.ignored_as_secret)
         {
             self.count_blocked(meta);
             *last_hash = None;
-            return;
+            return true;
         }
         self.clear_blocked_marker();
         *last_hash = source.read_text().map(|text| content_hash(&text));
+        true
     }
 
     /// Compatibility wrapper for callers that only need the clipboard text.
@@ -164,11 +174,18 @@ impl Watcher {
         last_hash: &mut Option<String>,
     ) -> Option<NewText> {
         let config = self.flags.config();
-        if config.honour_concealed && meta.concealed() {
-            self.count_blocked(meta);
-            *last_hash = None;
-            self.flags.clear_own_write();
-            return None;
+        if config.honour_concealed {
+            match meta.concealed() {
+                Concealment::Concealed => {
+                    self.count_blocked(meta);
+                    *last_hash = None;
+                    self.flags.clear_own_write();
+                    return None;
+                }
+                // Fail closed: do not read; the next poll checks again.
+                Concealment::Unknown => return None,
+                Concealment::Plain => {}
+            }
         }
         let ignored = source_app
             .as_deref()
@@ -233,17 +250,27 @@ impl Watcher {
 struct Unconcealed;
 
 impl ClipboardMeta for Unconcealed {
-    fn concealed(&self) -> bool {
-        false
+    fn concealed(&self) -> Concealment {
+        Concealment::Plain
     }
 }
 
+/// Whether `app` is on the ignore list. An entry matches whole words of the
+/// app name, case-insensitively: "Bitwarden" matches "com.bitwarden.desktop"
+/// and "Proton Pass" matches "proton-pass", but "Pass" does not match "Compass".
 fn is_ignored_app(ignored_apps: &[String], app: &str) -> bool {
-    let app = app.trim().to_lowercase();
+    let app = words(app);
     ignored_apps.iter().any(|ignored| {
-        let needle = ignored.trim().to_lowercase();
-        !needle.is_empty() && app.contains(&needle)
+        let needle = words(ignored);
+        !needle.is_empty() && app.windows(needle.len()).any(|run| run == needle)
     })
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Poll the system clipboard every [`POLL_INTERVAL`] on a background thread,
@@ -273,18 +300,16 @@ pub fn spawn_with_new_text(
                 if source.is_none() {
                     source = ArboardSource::new().ok();
                 }
-                if let (false, Some(src)) = (primed, source.as_mut()) {
-                    watcher.prime_with(
-                        src,
-                        &OsClipboardMeta,
-                        crate::frontmost::frontmost_app_name().as_deref(),
-                        &mut last_hash,
-                    );
-                    primed = true;
-                }
                 if let Some(src) = source.as_mut() {
                     let source_app = crate::frontmost::frontmost_app_name();
-                    if let Some(new_text) =
+                    if !primed {
+                        primed = watcher.prime_with(
+                            src,
+                            &OsClipboardMeta,
+                            source_app.as_deref(),
+                            &mut last_hash,
+                        );
+                    } else if let Some(new_text) =
                         watcher.poll_once_with(src, &OsClipboardMeta, source_app, &mut last_hash)
                     {
                         on_new(new_text);
@@ -315,19 +340,23 @@ mod tests {
         }
     }
 
-    struct FakeMeta(bool);
+    struct FakeMeta(Concealment);
 
     impl ClipboardMeta for FakeMeta {
-        fn concealed(&self) -> bool {
+        fn concealed(&self) -> Concealment {
             self.0
         }
     }
 
+    const PLAIN: FakeMeta = FakeMeta(Concealment::Plain);
+    const CONCEALED: FakeMeta = FakeMeta(Concealment::Concealed);
+    const UNKNOWN: FakeMeta = FakeMeta(Concealment::Unknown);
+
     struct VersionedMeta(u64);
 
     impl ClipboardMeta for VersionedMeta {
-        fn concealed(&self) -> bool {
-            true
+        fn concealed(&self) -> Concealment {
+            Concealment::Concealed
         }
 
         fn change_token(&self) -> Option<u64> {
@@ -351,7 +380,7 @@ mod tests {
         app: Option<&str>,
         last: &mut Option<String>,
     ) -> Option<NewText> {
-        watcher.poll_once_with(src, &FakeMeta(false), app.map(str::to_owned), last)
+        watcher.poll_once_with(src, &PLAIN, app.map(str::to_owned), last)
     }
 
     #[test]
@@ -376,11 +405,11 @@ mod tests {
         }
         let (flags, mut watcher, mut src, mut last) = setup();
         assert!(watcher
-            .poll_once_with(&mut Unreadable, &FakeMeta(true), None, &mut last)
+            .poll_once_with(&mut Unreadable, &CONCEALED, None, &mut last)
             .is_none());
         assert_eq!(flags.blocked_count(), 1);
         assert!(watcher
-            .poll_once_with(&mut Unreadable, &FakeMeta(true), None, &mut last)
+            .poll_once_with(&mut Unreadable, &CONCEALED, None, &mut last)
             .is_none());
         assert_eq!(flags.blocked_count(), 1);
         src.copy("not concealed");
@@ -388,6 +417,55 @@ mod tests {
             poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
             "not concealed"
         );
+    }
+
+    struct Unreadable;
+
+    impl ClipboardSource for Unreadable {
+        fn read_text(&mut self) -> Option<String> {
+            panic!("clipboard was read")
+        }
+    }
+
+    #[test]
+    fn unknown_concealment_skips_the_poll_and_retries() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        assert!(watcher
+            .poll_once_with(&mut Unreadable, &UNKNOWN, None, &mut last)
+            .is_none());
+        assert_eq!(flags.blocked_count(), 0);
+        src.copy("readable now");
+        assert_eq!(
+            watcher
+                .poll_once_with(&mut src, &PLAIN, None, &mut last)
+                .unwrap()
+                .text,
+            "readable now"
+        );
+    }
+
+    #[test]
+    fn unknown_concealment_at_launch_is_not_primed() {
+        let (_, mut watcher, _, mut last) = setup();
+        assert!(!watcher.prime_with(&mut Unreadable, &UNKNOWN, None, &mut last));
+        let mut src = FakeSource::default();
+        src.copy("at launch");
+        assert!(watcher.prime_with(&mut src, &PLAIN, None, &mut last));
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
+    }
+
+    #[test]
+    fn ignore_list_matches_whole_words_only() {
+        let list: Vec<String> = ["Pass", "Proton Pass", "Bitwarden"]
+            .map(String::from)
+            .to_vec();
+        assert!(is_ignored_app(&list, "com.bitwarden.desktop"));
+        assert!(is_ignored_app(&list, "BITWARDEN"));
+        assert!(is_ignored_app(&list, "proton-pass"));
+        assert!(is_ignored_app(&list, "Pass"));
+        assert!(!is_ignored_app(&list, "Compass"));
+        assert!(!is_ignored_app(&list, "Passwords"));
+        assert!(!is_ignored_app(&["  ".into()], "Anything"));
     }
 
     #[test]
@@ -406,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_app_match_is_case_insensitive_substring_and_counted() {
+    fn ignored_app_match_is_case_insensitive_by_word_and_counted() {
         let (flags, mut watcher, mut src, mut last) = setup();
         src.copy("password");
         assert!(poll(
@@ -447,7 +525,7 @@ mod tests {
         flags.update_config(config);
         src.copy("allowed by setting");
         let result = watcher
-            .poll_once_with(&mut src, &FakeMeta(true), None, &mut last)
+            .poll_once_with(&mut src, &CONCEALED, None, &mut last)
             .unwrap();
         assert_eq!(result.text, "allowed by setting");
         assert_eq!(flags.blocked_count(), 0);

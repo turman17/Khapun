@@ -26,21 +26,37 @@ pub enum CryptoError {
 pub struct Cipher(Aes256Gcm);
 
 impl Cipher {
+    /// The saved key, or a new one stored in the keychain when there is none.
+    /// Only safe when no row is encrypted under a key that may come back.
     pub fn from_secret_store(store: &dyn SecretStore) -> Result<Self, CryptoError> {
-        let encoded_key = match store.get(KEY_ACCOUNT) {
-            Ok(value) => value,
-            Err(SecretError::NotFound) => {
-                let key: [u8; KEY_BYTES] = random();
-                let value = STANDARD.encode(key);
-                store
-                    .put(KEY_ACCOUNT, &value)
-                    .map_err(|_| CryptoError::SecretStore)?;
-                value
-            }
-            Err(SecretError::StorageUnavailable) => return Err(CryptoError::SecretStore),
-        };
+        match Self::load(store)? {
+            Some(cipher) => Ok(cipher),
+            None => Self::create(store),
+        }
+    }
+
+    /// The saved key; `None` when the keychain has none. Never writes one.
+    pub fn load(store: &dyn SecretStore) -> Result<Option<Self>, CryptoError> {
+        match store.get(KEY_ACCOUNT) {
+            Ok(value) => Self::from_encoded(&value).map(Some),
+            Err(SecretError::NotFound) => Ok(None),
+            Err(SecretError::StorageUnavailable) => Err(CryptoError::SecretStore),
+        }
+    }
+
+    /// A new random key, replacing any saved one.
+    pub fn create(store: &dyn SecretStore) -> Result<Self, CryptoError> {
+        let key: [u8; KEY_BYTES] = random();
+        let value = STANDARD.encode(key);
+        store
+            .put(KEY_ACCOUNT, &value)
+            .map_err(|_| CryptoError::SecretStore)?;
+        Self::from_encoded(&value)
+    }
+
+    fn from_encoded(value: &str) -> Result<Self, CryptoError> {
         let key = STANDARD
-            .decode(encoded_key)
+            .decode(value)
             .map_err(|_| CryptoError::InvalidKey)?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| CryptoError::InvalidKey)?;
         Ok(Self(cipher))
@@ -97,6 +113,25 @@ mod tests {
                 .decrypt(&encrypted)
                 .unwrap(),
             "private history"
+        );
+    }
+
+    #[test]
+    fn load_never_creates_a_key_and_create_replaces_it() {
+        let store = InMemorySecretStore::default();
+        assert!(Cipher::load(&store).unwrap().is_none());
+        assert_eq!(store.get(KEY_ACCOUNT), Err(SecretError::NotFound));
+
+        let first = Cipher::create(&store).unwrap();
+        let encrypted = first.encrypt("old");
+        let loaded = Cipher::load(&store).unwrap().unwrap();
+        assert_eq!(loaded.decrypt(&encrypted).unwrap(), "old");
+
+        Cipher::create(&store).unwrap();
+        let replaced = Cipher::load(&store).unwrap().unwrap();
+        assert_eq!(
+            replaced.decrypt(&encrypted),
+            Err(CryptoError::InvalidCiphertext)
         );
     }
 

@@ -54,6 +54,14 @@ pub struct InMemorySecretStore {
     values: Mutex<HashMap<String, String>>,
 }
 
+#[cfg(test)]
+impl InMemorySecretStore {
+    /// How many items are stored.
+    pub fn values_len(&self) -> usize {
+        self.values.lock().map_or(0, |values| values.len())
+    }
+}
+
 impl SecretStore for InMemorySecretStore {
     fn put(&self, key: &str, value: &str) -> Result<(), SecretError> {
         self.values
@@ -84,6 +92,11 @@ impl SecretStore for InMemorySecretStore {
 
 pub fn secret_key(entry_id: i64) -> String {
     format!("entry-{entry_id}")
+}
+
+/// A keychain account for a secret stored before its row exists.
+pub fn new_secret_key() -> String {
+    format!("copy-{:032x}", rand::random::<u128>())
 }
 
 #[cfg(test)]

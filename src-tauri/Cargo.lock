@@ -1898,6 +1898,8 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "windows 0.62.2",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

@@ -41,6 +41,10 @@ pub enum StoreError {
     DuplicateFavorite,
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    /// Encrypted rows exist but the key to read them is missing or wrong.
+    /// The text is `ipc::HISTORY_LOCKED`, part of the IPC contract.
+    #[error("history-locked")]
+    Locked,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -53,9 +57,20 @@ pub fn content_hash(content: &str) -> String {
         .collect()
 }
 
+/// What a bulk delete removed. Secret rows keep their value in the keychain
+/// under `keychain_refs`; the caller deletes those items.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Evicted {
+    pub rows: usize,
+    pub keychain_refs: Vec<String>,
+}
+
 pub struct Store {
     conn: Connection,
     cipher: Option<Cipher>,
+    /// Set by [`Store::lock`]: rows cannot be read or written until
+    /// [`Store::unlock`] or [`Store::reset`].
+    locked: bool,
     /// How many entries History shows (and the watcher keeps).
     cap: usize,
     /// Last timestamp handed out; new ones are strictly later so that
@@ -133,6 +148,7 @@ impl Store {
         Ok(Self {
             conn,
             cipher,
+            locked: false,
             cap: HISTORY_CAP,
             last_stamp,
         })
@@ -146,6 +162,69 @@ impl Store {
     /// Whether new and rewritten rows are encrypted.
     pub fn encrypted(&self) -> bool {
         self.cipher.is_some()
+    }
+
+    /// The key new and rewritten rows are encrypted with.
+    pub fn cipher(&self) -> Option<&Cipher> {
+        self.cipher.as_ref()
+    }
+
+    /// Whether the encrypted rows cannot be read (see [`StoreError::Locked`]).
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Stop reading and writing rows until [`Store::unlock`] or [`Store::reset`].
+    pub fn lock(&mut self) {
+        self.cipher = None;
+        self.locked = true;
+    }
+
+    /// Use `cipher` if it opens every encrypted row and return `true`;
+    /// otherwise lock the store and return `false`.
+    pub fn unlock(&mut self, cipher: Cipher) -> Result<bool> {
+        let opens = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT content, label, is_secret FROM entries WHERE enc = 1")?;
+            let mut rows = stmt.query([])?;
+            let mut opens = true;
+            while let Some(row) = rows.next()? {
+                let content: String = row.get(0)?;
+                let label: Option<String> = row.get(1)?;
+                let is_secret: bool = row.get(2)?;
+                if (!is_secret && cipher.decrypt(&content).is_err())
+                    || label.is_some_and(|label| cipher.decrypt(&label).is_err())
+                {
+                    opens = false;
+                    break;
+                }
+            }
+            opens
+        };
+        if opens {
+            self.cipher = Some(cipher);
+            self.locked = false;
+        } else {
+            self.lock();
+        }
+        Ok(opens)
+    }
+
+    /// Delete every row, favorites included, and continue unlocked and
+    /// unencrypted ("Start a fresh history").
+    pub fn reset(&mut self) -> Result<Evicted> {
+        let evicted = self.delete_where("1 = 1", &[])?;
+        self.cipher = None;
+        self.locked = false;
+        Ok(evicted)
+    }
+
+    fn ensure_unlocked(&self) -> Result<()> {
+        if self.locked {
+            return Err(StoreError::Locked);
+        }
+        Ok(())
     }
 
     /// Whether any row is stored encrypted (it then needs the key to be read).
@@ -169,6 +248,7 @@ impl Store {
         content: &str,
         source_app: Option<&str>,
     ) -> Result<Entry> {
+        self.ensure_unlocked()?;
         let hash = content_hash(content);
         let now = self.next_stamp()?;
         let existing: Option<i64> = self
@@ -212,6 +292,29 @@ impl Store {
         self.get(id)
     }
 
+    /// Insert a secret copy whose value is already in the keychain under
+    /// `keychain_ref`. The row is blank from the start, so neither the text
+    /// nor its hash ever reaches the file.
+    pub fn record_secret(&mut self, source_app: Option<&str>, keychain_ref: &str) -> Result<Entry> {
+        self.ensure_unlocked()?;
+        let now = self.next_stamp()?;
+        let enc = i64::from(self.cipher.is_some());
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO entries (content, content_hash, created_at, last_used_at, is_secret,
+                 keychain_ref, source_app, enc)
+             VALUES ('', 'pending:' || ?1, ?2, ?2, 1, ?1, ?3, ?4)",
+            params![keychain_ref, now, source_app, enc],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE entries SET content_hash = 'secret:' || id WHERE id = ?1",
+            [id],
+        )?;
+        tx.commit()?;
+        self.get(id)
+    }
+
     pub fn get(&self, id: i64) -> Result<Entry> {
         let raw = self
             .conn
@@ -229,6 +332,7 @@ impl Store {
     /// a case-insensitive substring of content or label. Secret content is
     /// never matched.
     pub fn list(&self, query: &ListQuery) -> Result<Vec<Entry>> {
+        self.ensure_unlocked()?;
         let sql = if query.favorites_only {
             format!(
                 "SELECT {COLUMNS} FROM entries WHERE is_favorite = 1 ORDER BY position ASC, id ASC"
@@ -468,30 +572,50 @@ impl Store {
     }
 
     /// Delete non-favorite entries older than the newest `cap` entries.
-    /// Returns the number of deleted rows.
-    pub fn evict(&mut self, cap: usize) -> Result<usize> {
+    pub fn evict(&mut self, cap: usize) -> Result<Evicted> {
         let cap = i64::try_from(cap).unwrap_or(i64::MAX);
-        Ok(self.conn.execute(
-            "DELETE FROM entries WHERE is_favorite = 0 AND id NOT IN (
+        self.delete_where(
+            "is_favorite = 0 AND id NOT IN (
                  SELECT id FROM entries ORDER BY last_used_at DESC, id DESC LIMIT ?1
              )",
-            [cap],
-        )?)
+            &[&cap],
+        )
     }
 
-    /// Delete non-favorite entries created before the retention cutoff.
-    pub fn evict_older_than(&mut self, days: u32) -> Result<usize> {
+    /// Delete non-favorite entries last copied or pasted before the
+    /// retention cutoff.
+    pub fn evict_older_than(&mut self, days: u32) -> Result<Evicted> {
         let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(i64::from(days)))
             .format(TIMESTAMP)
             .map_err(|_| StoreError::Timestamp)?;
-        Ok(self.conn.execute(
-            "DELETE FROM entries WHERE is_favorite = 0 AND created_at < ?1",
-            [cutoff],
-        )?)
+        self.delete_where("is_favorite = 0 AND last_used_at < ?1", &[&cutoff])
+    }
+
+    /// Delete the rows matching `condition` in one transaction, returning the
+    /// keychain references of the secret ones.
+    fn delete_where(
+        &mut self,
+        condition: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Evicted> {
+        let tx = self.conn.transaction()?;
+        let keychain_refs = tx
+            .prepare(&format!(
+                "SELECT keychain_ref FROM entries WHERE keychain_ref IS NOT NULL AND ({condition})"
+            ))?
+            .query_map(params, |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let rows = tx.execute(&format!("DELETE FROM entries WHERE {condition}"), params)?;
+        tx.commit()?;
+        Ok(Evicted {
+            rows,
+            keychain_refs,
+        })
     }
 
     /// Rewrite every row between plaintext and encrypted form atomically.
     pub fn set_encryption(&mut self, on: bool, cipher: Cipher) -> Result<()> {
+        self.ensure_unlocked()?;
         let tx = self.conn.transaction()?;
         let mut stmt = tx.prepare("SELECT id, content, label, is_secret, enc FROM entries")?;
         let rows = stmt.query_map([], |row| {
@@ -547,6 +671,7 @@ impl Store {
     }
 
     fn decode_entry(&self, raw: RawEntry) -> Result<Entry> {
+        self.ensure_unlocked()?;
         let mut entry = raw.entry;
         if raw.enc {
             let cipher = self.cipher.as_ref().ok_or(CryptoError::InvalidCiphertext)?;

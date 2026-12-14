@@ -1,7 +1,7 @@
 //! Global hotkeys from the accelerator strings in `Settings`. `apply` swaps
-//! the whole set at once and puts the previous set back when the OS refuses
-//! one of the new shortcuts, so a failed change never leaves the user without
-//! a way to open History.
+//! one field at a time, keeping the old shortcut until the new one registers,
+//! and puts every changed field back when the OS refuses one, so a failed
+//! change never leaves the user without a way to open History.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -36,7 +36,8 @@ pub struct Binding {
 pub enum HotkeyError {
     #[error("{field}: {reason}")]
     Invalid { field: &'static str, reason: String },
-    #[error("{0} already in use")]
+    /// The UI strips the "<field>: " prefix and shows the rest under the field.
+    #[error("{0}: Already in use")]
     InUse(&'static str),
 }
 
@@ -68,27 +69,54 @@ pub fn bindings(settings: &Settings) -> Result<Vec<Binding>, HotkeyError> {
 
 /// The OS side of registration, behind a trait so `swap` is testable.
 pub trait Registrar {
-    fn unregister_all(&mut self);
+    fn unregister(&mut self, binding: Binding);
     /// `false` when the OS (or another app) refuses the shortcut.
     fn register(&mut self, binding: Binding) -> bool;
 }
 
-/// Replace `active` with `next`. On the first refusal, restore `active` and
-/// name the field that failed.
+const ACTIONS: [Action; 3] = [Action::History, Action::Favorites, Action::PasteLast];
+
+fn find(bindings: &[Binding], action: Action) -> Option<Binding> {
+    bindings.iter().copied().find(|b| b.action == action)
+}
+
+/// Unregister `from` (if any), then register `to` (if any).
+fn replace(registrar: &mut dyn Registrar, from: Option<Binding>, to: Option<Binding>) -> bool {
+    if let Some(from) = from {
+        registrar.unregister(from);
+    }
+    to.is_none_or(|to| registrar.register(to))
+}
+
+/// Replace `active` with `next`, one action at a time: the old shortcut is
+/// dropped just before its replacement registers. On the first refusal, put
+/// back that field and every field already changed, and name the field.
 pub fn swap(
     registrar: &mut dyn Registrar,
     active: &[Binding],
     next: &[Binding],
 ) -> Result<(), HotkeyError> {
-    registrar.unregister_all();
-    for binding in next {
-        if !registrar.register(*binding) {
-            registrar.unregister_all();
-            for previous in active {
-                let _ = registrar.register(*previous);
-            }
-            return Err(HotkeyError::InUse(binding.field));
+    let mut done: Vec<(Option<Binding>, Option<Binding>)> = Vec::new();
+    for action in ACTIONS {
+        let old = find(active, action);
+        let new = find(next, action);
+        if old.map(|b| b.shortcut) == new.map(|b| b.shortcut) {
+            continue;
         }
+        if replace(registrar, old, new) {
+            done.push((old, new));
+            continue;
+        }
+        done.push((old, None));
+        for (old, new) in done.into_iter().rev() {
+            if !replace(registrar, new, old) {
+                if let Some(old) = old {
+                    eprintln!("khapun: could not restore the {} hotkey", old.field);
+                }
+            }
+        }
+        let field = new.map_or("hotkey", |b| b.field);
+        return Err(HotkeyError::InUse(field));
     }
     Ok(())
 }
@@ -114,8 +142,8 @@ struct Active {
 struct PluginRegistrar<'a>(&'a AppHandle);
 
 impl Registrar for PluginRegistrar<'_> {
-    fn unregister_all(&mut self) {
-        let _ = self.0.global_shortcut().unregister_all();
+    fn unregister(&mut self, binding: Binding) {
+        let _ = self.0.global_shortcut().unregister(binding.shortcut);
     }
 
     fn register(&mut self, binding: Binding) -> bool {
@@ -153,8 +181,9 @@ fn fire(app: &AppHandle, action: Action) {
     }
 }
 
-/// Register the hotkeys from `settings`, replacing the current ones. On
-/// failure the previous hotkeys stay active.
+/// Register the hotkeys from `settings`, replacing the ones registered now
+/// (not the saved ones, which may have failed at launch). On failure the
+/// previous hotkeys stay active.
 pub fn apply(app: &AppHandle, settings: &Settings) -> Result<(), HotkeyError> {
     let next = bindings(settings)?;
     if app.try_state::<Active>().is_none() {
@@ -179,8 +208,8 @@ mod tests {
     }
 
     impl Registrar for FakeRegistrar {
-        fn unregister_all(&mut self) {
-            self.registered.clear();
+        fn unregister(&mut self, binding: Binding) {
+            self.registered.retain(|b| b.shortcut != binding.shortcut);
         }
         fn register(&mut self, binding: Binding) -> bool {
             if self.taken.contains(&binding.shortcut) {
@@ -239,7 +268,70 @@ mod tests {
         swap(&mut registrar, &[], &old).unwrap();
 
         swap(&mut registrar, &old, &new).unwrap();
-        assert_eq!(registrar.registered, new);
+        assert_eq!(sorted(&registrar.registered), sorted(&new));
+    }
+
+    fn sorted(bindings: &[Binding]) -> Vec<&'static str> {
+        let mut fields: Vec<_> = bindings.iter().map(|b| b.field).collect();
+        fields.sort();
+        fields
+    }
+
+    /// Records the calls so the order of unregister and register is visible.
+    #[derive(Default)]
+    struct Recorder {
+        taken: Vec<Shortcut>,
+        calls: Vec<String>,
+    }
+
+    impl Registrar for Recorder {
+        fn unregister(&mut self, binding: Binding) {
+            self.calls
+                .push(format!("-{}", binding.shortcut.into_string()));
+        }
+        fn register(&mut self, binding: Binding) -> bool {
+            let ok = !self.taken.contains(&binding.shortcut);
+            self.calls.push(format!(
+                "+{}{}",
+                binding.shortcut.into_string(),
+                if ok { "" } else { " refused" }
+            ));
+            ok
+        }
+    }
+
+    #[test]
+    fn unchanged_fields_are_left_alone_and_changed_ones_swap_in_place() {
+        let old = bindings(&Settings::default()).unwrap();
+        let new = bindings(&with_history("CmdOrCtrl+Shift+H")).unwrap();
+        let mut registrar = Recorder::default();
+        swap(&mut registrar, &old, &new).unwrap();
+        assert_eq!(registrar.calls.len(), 2);
+        assert!(registrar.calls[0].starts_with('-'));
+        assert!(registrar.calls[0].ends_with("KeyV"));
+        assert!(registrar.calls[1].starts_with('+'));
+        assert!(registrar.calls[1].ends_with("KeyH"));
+    }
+
+    #[test]
+    fn a_later_refusal_restores_earlier_changed_fields() {
+        let old = bindings(&Settings::default()).unwrap();
+        let new = bindings(&Settings {
+            hotkey_history: "CmdOrCtrl+Shift+H".into(),
+            hotkey_favorites: "CmdOrCtrl+Shift+J".into(),
+            ..Settings::default()
+        })
+        .unwrap();
+        let mut registrar = FakeRegistrar {
+            taken: vec![new[1].shortcut],
+            ..Default::default()
+        };
+        swap(&mut registrar, &[], &old).unwrap();
+
+        let err = swap(&mut registrar, &old, &new).unwrap_err();
+        assert_eq!(err, HotkeyError::InUse("hotkeyFavorites"));
+        assert_eq!(sorted(&registrar.registered), sorted(&old));
+        assert_eq!(registrar.registered.len(), 2);
     }
 
     #[test]
@@ -254,8 +346,8 @@ mod tests {
 
         let err = swap(&mut registrar, &old, &new).unwrap_err();
         assert_eq!(err, HotkeyError::InUse("hotkeyHistory"));
-        assert_eq!(err.to_string(), "hotkeyHistory already in use");
-        assert_eq!(registrar.registered, old);
+        assert_eq!(err.to_string(), "hotkeyHistory: Already in use");
+        assert_eq!(sorted(&registrar.registered), sorted(&old));
     }
 
     #[test]

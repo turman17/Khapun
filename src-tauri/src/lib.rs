@@ -14,6 +14,8 @@ pub mod settings;
 pub mod store;
 pub mod tray;
 pub mod watcher;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -58,21 +60,33 @@ pub(crate) fn toggle_window(app: &AppHandle, label: &str) {
     }
 }
 
-/// Register the hotkeys from settings. If the OS refuses them (another app
-/// took one), fall back to the defaults so History can still be opened, and
-/// leave the settings file alone so the user sees and fixes it in Settings.
-fn register_hotkeys(app: &AppHandle, settings: &Settings) {
-    if let Err(err) = hotkeys::apply(app, settings) {
-        eprintln!("khapun: hotkeys from settings not registered: {err}");
-        if let Err(err) = hotkeys::apply(app, &Settings::default()) {
-            eprintln!("khapun: default hotkeys not registered: {err}");
-        }
+/// Register the hotkeys from settings and return the settings with the
+/// hotkeys actually in effect. If the OS refuses them (another app took
+/// one), fall back to the defaults so History can still be opened; the
+/// settings file is left alone, Settings shows what is active.
+fn register_hotkeys(app: &AppHandle, settings: Settings) -> Settings {
+    let Err(err) = hotkeys::apply(app, &settings) else {
+        return settings;
+    };
+    eprintln!("khapun: hotkeys from settings not registered: {err}");
+    let defaults = Settings::default();
+    let effective = Settings {
+        hotkey_history: defaults.hotkey_history,
+        hotkey_favorites: defaults.hotkey_favorites,
+        hotkey_paste_last: defaults.hotkey_paste_last,
+        ..settings
+    };
+    if let Err(err) = hotkeys::apply(app, &effective) {
+        eprintln!("khapun: default hotkeys not registered: {err}");
     }
+    effective
 }
 
 /// Open the history database in `dir` (creating the dir) with the History cap
-/// and encryption from `settings`. If the keychain refuses the key, History
-/// stays readable but unencrypted, and Settings shows encryption as off.
+/// and encryption from `settings`. Before onboarding the keychain is left
+/// alone (its prompt belongs to the Permissions step) unless rows are
+/// already encrypted. A refused key leaves new History unencrypted (the
+/// setting stays on); a missing or wrong key for encrypted rows locks it.
 fn open_store(
     dir: &Path,
     settings: &Settings,
@@ -81,10 +95,13 @@ fn open_store(
     std::fs::create_dir_all(dir)?;
     let mut store = Store::open(dir.join("khapun.db"))?;
     store.set_cap(settings.history_cap as usize);
-    // Also encrypts rows from before encryption existed, or decrypts rows
-    // left from when it was on.
-    if let Err(err) = commands::apply_encryption(&mut store, secrets, settings.encrypt_history) {
-        eprintln!("khapun: history encryption setting not applied: {err}");
+    if settings.onboarded || store.has_encrypted_rows()? {
+        // Also encrypts rows from before encryption existed, or decrypts
+        // rows left from when it was on.
+        if let Err(err) = commands::unlock_and_apply(&mut store, secrets, settings.encrypt_history)
+        {
+            eprintln!("khapun: history encryption setting not applied: {err}");
+        }
     }
     Ok(store)
 }
@@ -96,6 +113,7 @@ fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
     watcher::spawn_with_new_text(flags, move |new| {
         let state = app.state::<AppState>();
         let Ok(mut store) = state.store.lock() else {
+            eprintln!("khapun: copy not recorded: the history database is unavailable");
             return;
         };
         let cap = state.settings().history_cap as usize;
@@ -146,6 +164,7 @@ pub fn run() {
             commands::open_permission,
             commands::complete_onboarding,
             commands::clear_history,
+            commands::reset_history,
             commands::security_stats,
             commands::set_encryption,
             commands::paste_last,
@@ -162,14 +181,15 @@ pub fn run() {
             let flags = Arc::new(WatcherFlags::default());
             flags.update_config(commands::watcher_config(&settings));
             let secrets = secrets::KeyringStore;
+            let store = open_store(&data_dir, &settings, &secrets)?;
+            let settings = register_hotkeys(handle, settings);
             app.manage(AppState {
-                store: Mutex::new(open_store(&data_dir, &settings, &secrets)?),
+                store: Mutex::new(store),
                 secrets: Box::new(secrets),
                 flags: flags.clone(),
                 settings: RwLock::new(settings.clone()),
                 data_dir,
             });
-            register_hotkeys(handle, &settings);
             tray::build(handle)?;
             start_watcher(handle, flags);
             start_retention(handle);

@@ -1,5 +1,5 @@
 use khapun_lib::ipc::{ListQuery, MoveDirection};
-use khapun_lib::store::{Store, StoreError, HISTORY_CAP};
+use khapun_lib::store::{Evicted, Store, StoreError, HISTORY_CAP};
 
 fn history(filter: &str) -> ListQuery {
     ListQuery {
@@ -105,7 +105,7 @@ fn evict_keeps_favorites_and_newest() {
         store.record(text).unwrap();
     }
 
-    assert_eq!(store.evict(2).unwrap(), 2);
+    assert_eq!(store.evict(2).unwrap().rows, 2);
     assert_eq!(
         contents(&store, &history("")),
         ["new2", "new1", "old favorite"]
@@ -469,25 +469,155 @@ fn migrates_version_two_database_to_encryption_column() {
 }
 
 #[test]
-fn retention_eviction_keeps_favorites() {
+fn retention_eviction_keeps_favorites_and_recently_used_entries() {
     let path = temp_db("retention");
     let mut store = Store::open(&path).unwrap();
     let favorite = store.record("favorite").unwrap();
     store.toggle_favorite(favorite.id).unwrap();
     store.record("old history").unwrap();
+    let secret = store.record("old secret").unwrap();
+    store
+        .set_secret_ref(secret.id, Some("entry-old".into()))
+        .unwrap();
+    let recopied = store.record("first seen long ago").unwrap();
     drop(store);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE entries SET created_at = '2000-01-01T00:00:00.000000000Z'",
-        [],
+        "UPDATE entries SET created_at = '2000-01-01T00:00:00.000000000Z',
+             last_used_at = '2000-01-01T00:00:00.000000000Z' WHERE id != ?1",
+        [recopied.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE entries SET created_at = '2000-01-01T00:00:00.000000000Z' WHERE id = ?1",
+        [recopied.id],
     )
     .unwrap();
     drop(conn);
 
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.evict_older_than(30).unwrap(), 1);
-    assert_eq!(contents(&store, &history("")), ["favorite"]);
+    assert_eq!(
+        store.evict_older_than(30).unwrap(),
+        Evicted {
+            rows: 2,
+            keychain_refs: vec!["entry-old".into()],
+        }
+    );
+    assert_eq!(
+        contents(&store, &history("")),
+        ["first seen long ago", "favorite"]
+    );
     drop(store);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn evict_returns_keychain_refs_of_deleted_secrets_only() {
+    let mut store = Store::open_in_memory().unwrap();
+    let kept_secret = store.record("favorite secret").unwrap();
+    store
+        .set_secret_ref(kept_secret.id, Some("entry-fav".into()))
+        .unwrap();
+    store.toggle_favorite(kept_secret.id).unwrap();
+    let gone = store.record("old secret").unwrap();
+    store
+        .set_secret_ref(gone.id, Some("entry-gone".into()))
+        .unwrap();
+    store.record("old plain").unwrap();
+    store.record("newest").unwrap();
+
+    let evicted = store.evict(1).unwrap();
+    assert_eq!(evicted.rows, 2);
+    assert_eq!(evicted.keychain_refs, ["entry-gone"]);
+    assert_eq!(
+        store.keychain_ref(kept_secret.id).unwrap().as_deref(),
+        Some("entry-fav")
+    );
+}
+
+#[test]
+fn record_secret_writes_a_blank_row_with_a_placeholder_hash() {
+    let path = temp_db("record-secret");
+    let mut store = Store::open(&path).unwrap();
+    let entry = store.record_secret(Some("Bitwarden"), "copy-1").unwrap();
+    assert!(entry.is_secret);
+    assert_eq!(entry.content, "");
+    assert_eq!(entry.source_app.as_deref(), Some("Bitwarden"));
+    assert_eq!(
+        store.keychain_ref(entry.id).unwrap().as_deref(),
+        Some("copy-1")
+    );
+    store.record_secret(None, "copy-2").unwrap();
+    drop(store);
+
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    let hash: String = disk
+        .query_row(
+            "SELECT content_hash FROM entries WHERE id = ?1",
+            [entry.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hash, format!("secret:{}", entry.id));
+    drop(disk);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_or_wrong_key_locks_and_reset_starts_fresh() {
+    let path = temp_db("locked");
+    let mut store = Store::open(&path).unwrap();
+    let fav = store.record("favorite").unwrap();
+    store.toggle_favorite(fav.id).unwrap();
+    store
+        .set_secret_ref(fav.id, Some("entry-fav".into()))
+        .unwrap();
+    store.record("private").unwrap();
+    let cipher = test_cipher();
+    store.set_encryption(true, cipher.clone()).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(!store.unlock(test_cipher()).unwrap());
+    assert!(store.locked());
+    assert!(matches!(store.list(&history("")), Err(StoreError::Locked)));
+    assert!(matches!(store.list(&favorites()), Err(StoreError::Locked)));
+    assert!(matches!(store.record("new"), Err(StoreError::Locked)));
+    assert!(matches!(
+        store.set_encryption(false, cipher.clone()),
+        Err(StoreError::Locked)
+    ));
+    assert_eq!(
+        StoreError::Locked.to_string(),
+        khapun_lib::ipc::HISTORY_LOCKED
+    );
+
+    assert!(store.unlock(cipher).unwrap());
+    assert!(!store.locked());
+    assert_eq!(contents(&store, &history("")), ["private", ""]);
+
+    store.lock();
+    let evicted = store.reset().unwrap();
+    assert_eq!(evicted.rows, 2);
+    assert_eq!(evicted.keychain_refs, ["entry-fav"]);
+    assert!(!store.locked());
+    assert!(!store.encrypted());
+    assert!(contents(&store, &history("")).is_empty());
+    store.record("fresh").unwrap();
+    assert_eq!(contents(&store, &history("")), ["fresh"]);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unlock_fails_when_rows_are_under_two_keys() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.record("under the old key").unwrap();
+    store.set_encryption(true, test_cipher()).unwrap();
+    store.lock();
+    // What the old code did when the key went missing: a new key for new rows.
+    let new_key = test_cipher();
+    assert!(!store.unlock(new_key).unwrap());
+    assert!(store.locked());
 }

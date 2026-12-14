@@ -12,10 +12,10 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::crypto::Cipher;
 use crate::ipc::{
     Entry, ListQuery, MoveDirection, PasteOutcome, PermissionKind, PermissionStatus, SecurityStats,
-    Separator, Settings, WindowLabel, HISTORY_CHANGED,
+    Separator, Settings, WindowLabel, HISTORY_CHANGED, SETTINGS_CHANGED,
 };
 use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
-use crate::secrets::{secret_key, SecretError, SecretStore};
+use crate::secrets::{new_secret_key, secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
 use crate::watcher::{NewText, WatcherConfig, WatcherFlags};
 use crate::{
@@ -59,6 +59,11 @@ impl AppState {
 /// Tell every window that the history or favorites changed.
 pub fn notify_changed(app: &AppHandle) {
     let _ = app.emit(HISTORY_CHANGED, ());
+}
+
+/// Tell every window the settings changed, with the full new settings.
+fn settings_changed(app: &AppHandle, settings: &Settings) {
+    let _ = app.emit(SETTINGS_CHANGED, settings);
 }
 
 fn to_ipc(err: StoreError) -> String {
@@ -166,59 +171,138 @@ impl Keystrokes for MainThreadKeystrokes {
     }
 }
 
-/// Delete every non-favorite entry (and the keychain items of secret ones).
-fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(), String> {
-    let all = ListQuery {
-        filter: String::new(),
-        favorites_only: false,
-    };
-    for entry in store.list(&all).map_err(to_ipc)? {
-        if !entry.is_favorite && entry.is_secret {
-            delete_with_secret(store, secrets, entry.id)?;
+/// Delete the keychain items of rows that are gone. A failure only leaves an
+/// orphaned item behind, so it is logged rather than returned.
+fn forget_secrets(secrets: &dyn SecretStore, keychain_refs: &[String]) {
+    for key in keychain_refs {
+        match secrets.delete(key) {
+            Ok(()) | Err(SecretError::NotFound) => {}
+            Err(err) => eprintln!("khapun: a deleted secret stayed in the keychain: {err}"),
         }
     }
-    store.evict(0).map_err(to_ipc)?;
+}
+
+/// Delete every non-favorite entry (and the keychain items of secret ones).
+fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(), String> {
+    let evicted = store.evict(0).map_err(to_ipc)?;
+    forget_secrets(secrets, &evicted.keychain_refs);
     Ok(())
 }
 
-/// Store a new clipboard copy, move it to the keychain when the watcher says
-/// so (an ignored app with "record as secret"), and trim History to `cap`.
-/// If the keychain refuses, a newly created row is dropped rather than kept
-/// in plain text.
+/// Store a new clipboard copy (as a secret when the watcher says so: an
+/// ignored app with "record as secret") and trim History to `cap`.
 pub fn record_copy(
     store: &mut Store,
     secrets: &dyn SecretStore,
     new: NewText,
     cap: usize,
 ) -> Result<(), String> {
-    let entry = store
-        .record_with_source_app(&new.text, new.source_app.as_deref())
-        .map_err(to_ipc)?;
     if new.as_secret {
-        if let Err(err) = make_secret(store, secrets, entry.id) {
-            if entry.created_at == entry.last_used_at {
-                let _ = store.delete(entry.id);
-            }
-            return Err(err);
-        }
+        record_secret_copy(store, secrets, &new)?;
+    } else {
+        store
+            .record_with_source_app(&new.text, new.source_app.as_deref())
+            .map_err(to_ipc)?;
     }
-    store.evict(cap).map_err(to_ipc)?;
+    let evicted = store.evict(cap).map_err(to_ipc)?;
+    forget_secrets(secrets, &evicted.keychain_refs);
+    Ok(())
+}
+
+/// The keychain item first, then a row that is blank from the start, so the
+/// text never touches the database. No row without its keychain item.
+fn record_secret_copy(
+    store: &mut Store,
+    secrets: &dyn SecretStore,
+    new: &NewText,
+) -> Result<(), String> {
+    if store.locked() {
+        return Err(to_ipc(StoreError::Locked));
+    }
+    let key = new_secret_key();
+    secrets.put(&key, &new.text).map_err(secret_to_ipc)?;
+    if let Err(err) = store.record_secret(new.source_app.as_deref(), &key) {
+        let _ = secrets.delete(&key);
+        return Err(to_ipc(err));
+    }
     Ok(())
 }
 
 /// Bring the rows in line with `on`: encrypt plain rows or decrypt old ones.
-/// The key comes from the keychain (created on first use); it is only fetched
-/// when there is something to do, so "off" never touches the keychain.
+/// Uses the store's key, else the keychain's (created on first use; safe
+/// because no row is encrypted then). "Off" with nothing encrypted never
+/// touches the keychain.
 pub fn apply_encryption(
     store: &mut Store,
     secrets: &dyn SecretStore,
     on: bool,
 ) -> Result<(), String> {
+    if store.locked() {
+        return Err(to_ipc(StoreError::Locked));
+    }
     if !on && !store.encrypted() && !store.has_encrypted_rows().map_err(to_ipc)? {
         return Ok(());
     }
-    let cipher = Cipher::from_secret_store(secrets).map_err(|err| err.to_string())?;
+    let cipher = match store.cipher() {
+        Some(cipher) => cipher.clone(),
+        None => Cipher::from_secret_store(secrets).map_err(|err| err.to_string())?,
+    };
     store.set_encryption(on, cipher).map_err(to_ipc)
+}
+
+/// Open the encrypted rows with the saved key, then apply `on`. Never makes
+/// a new key while rows are encrypted (that would strand them): a missing,
+/// refused or wrong key locks the store instead ("history-locked").
+pub fn unlock_and_apply(
+    store: &mut Store,
+    secrets: &dyn SecretStore,
+    on: bool,
+) -> Result<(), String> {
+    if store.has_encrypted_rows().map_err(to_ipc)? {
+        let unlocked = match Cipher::load(secrets) {
+            Ok(Some(cipher)) => store.unlock(cipher).map_err(to_ipc)?,
+            Ok(None) | Err(_) => {
+                store.lock();
+                false
+            }
+        };
+        if !unlocked {
+            return Err(to_ipc(StoreError::Locked));
+        }
+    }
+    apply_encryption(store, secrets, on)
+}
+
+/// The Keychain permission step: read or create the history key (this is
+/// where the OS prompt appears), then encrypt if `on`. A locked store only
+/// retries the saved key.
+fn keychain_step(store: &mut Store, secrets: &dyn SecretStore, on: bool) -> Result<(), String> {
+    if store.locked() || store.has_encrypted_rows().map_err(to_ipc)? {
+        return unlock_and_apply(store, secrets, on);
+    }
+    let cipher = match store.cipher() {
+        Some(cipher) => cipher.clone(),
+        None => Cipher::from_secret_store(secrets).map_err(|err| err.to_string())?,
+    };
+    if on {
+        store.set_encryption(true, cipher).map_err(to_ipc)?;
+    }
+    Ok(())
+}
+
+/// "Start a fresh history": delete every row, favorites included, and their
+/// keychain items; continue unlocked, under a new key when `encrypt`.
+fn reset_store(store: &mut Store, secrets: &dyn SecretStore, encrypt: bool) -> Result<(), String> {
+    let evicted = store.reset().map_err(to_ipc)?;
+    forget_secrets(secrets, &evicted.keychain_refs);
+    if encrypt {
+        match Cipher::create(secrets) {
+            Ok(cipher) => store.set_encryption(true, cipher).map_err(to_ipc)?,
+            // Like a refused keychain at launch: history continues unencrypted.
+            Err(err) => eprintln!("khapun: history continues unencrypted: {err}"),
+        }
+    }
+    Ok(())
 }
 
 /// What the watcher needs to know from the settings.
@@ -240,8 +324,12 @@ pub fn apply_retention(app: &AppHandle) {
         .store()
         .and_then(|mut store| store.evict_older_than(days).map_err(to_ipc));
     match evicted {
-        Ok(0) => {}
-        Ok(_) => notify_changed(app),
+        Ok(evicted) => {
+            forget_secrets(state.secrets.as_ref(), &evicted.keychain_refs);
+            if evicted.rows > 0 {
+                notify_changed(app);
+            }
+        }
         Err(err) => eprintln!("khapun: retention cleanup failed: {err}"),
     }
 }
@@ -462,8 +550,70 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.settings()
 }
 
-/// Validate, register the new hotkeys (the old ones stay if that fails),
-/// persist, then apply the rest. Returns the normalized settings. Async so
+/// The steps of saving settings that can fail, in the order
+/// [`commit_settings`] runs them; behind a trait so the order is testable.
+trait SettingsSteps {
+    /// Make `settings`' hotkeys the active ones; on failure the active ones
+    /// are unchanged.
+    fn hotkeys(&mut self, settings: &Settings) -> Result<(), String>;
+    fn autostart(&mut self, enabled: bool) -> Result<(), String>;
+    fn save(&mut self, settings: &Settings) -> Result<(), String>;
+}
+
+struct AppSteps<'a> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+}
+
+impl SettingsSteps for AppSteps<'_> {
+    fn hotkeys(&mut self, settings: &Settings) -> Result<(), String> {
+        hotkeys::apply(self.app, settings).map_err(|err| err.to_string())
+    }
+    fn autostart(&mut self, enabled: bool) -> Result<(), String> {
+        set_autostart(self.app, enabled)
+    }
+    fn save(&mut self, settings: &Settings) -> Result<(), String> {
+        self.state.save_settings(settings.clone())
+    }
+}
+
+fn log_rollback(what: &str, result: Result<(), String>) {
+    if let Err(err) = result {
+        eprintln!("khapun: could not restore {what}: {err}");
+    }
+}
+
+/// Validate → hotkeys → launch at login → save; a failing step undoes the
+/// earlier ones, so nothing is saved that is not in effect. The encryption
+/// setting is kept as saved: only `set_encryption` rewrites the rows.
+fn commit_settings(
+    steps: &mut dyn SettingsSteps,
+    previous: &Settings,
+    requested: Settings,
+) -> Result<Settings, String> {
+    let mut next = settings::validate(requested).map_err(|err| err.to_string())?;
+    next.encrypt_history = previous.encrypt_history;
+    steps.hotkeys(&next)?;
+    let autostart_changed = next.launch_at_login != previous.launch_at_login;
+    if autostart_changed {
+        if let Err(err) = steps.autostart(next.launch_at_login) {
+            log_rollback("hotkeys", steps.hotkeys(previous));
+            return Err(err);
+        }
+    }
+    if let Err(err) = steps.save(&next) {
+        if autostart_changed {
+            log_rollback("launch at login", steps.autostart(previous.launch_at_login));
+        }
+        log_rollback("hotkeys", steps.hotkeys(previous));
+        return Err(err);
+    }
+    Ok(next)
+}
+
+/// Save and apply settings (see [`commit_settings`]), then the parts that
+/// cannot fail the change: watcher, History size, retention, and the
+/// `settings-changed` event. Returns the normalized settings. Async so
 /// hotkey registration can wait on the main thread without blocking it.
 #[tauri::command(async)]
 pub fn set_settings(
@@ -471,46 +621,34 @@ pub fn set_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> Result<Settings, String> {
-    let next = settings::validate(settings).map_err(|err| err.to_string())?;
     let previous = state.settings();
+    let mut steps = AppSteps {
+        app: &app,
+        state: state.inner(),
+    };
+    let next = commit_settings(&mut steps, &previous, settings)?;
 
-    // First, so a keychain refusal leaves every setting as it was.
-    if next.encrypt_history != previous.encrypt_history {
-        apply_encryption(
-            &mut *state.store()?,
-            state.secrets.as_ref(),
-            next.encrypt_history,
-        )?;
-    }
-
-    let hotkeys_changed = settings::hotkey_fields(&next) != settings::hotkey_fields(&previous);
-    if hotkeys_changed {
-        hotkeys::apply(&app, &next).map_err(|err| err.to_string())?;
-    }
-    if let Err(err) = state.save_settings(next.clone()) {
-        if hotkeys_changed {
-            let _ = hotkeys::apply(&app, &previous);
-        }
-        return Err(err);
-    }
-
-    if next.launch_at_login != previous.launch_at_login {
-        set_autostart(&app, next.launch_at_login)?;
-    }
     state.flags.update_config(watcher_config(&next));
     if next.history_cap != previous.history_cap {
-        let evicted = {
-            let mut store = state.store()?;
-            store.set_cap(next.history_cap as usize);
-            store.evict(next.history_cap as usize).map_err(to_ipc)?
-        };
-        if evicted > 0 {
-            notify_changed(&app);
+        let cap = next.history_cap as usize;
+        let evicted = state.store().and_then(|mut store| {
+            store.set_cap(cap);
+            store.evict(cap).map_err(to_ipc)
+        });
+        match evicted {
+            Ok(evicted) => {
+                forget_secrets(state.secrets.as_ref(), &evicted.keychain_refs);
+                if evicted.rows > 0 {
+                    notify_changed(&app);
+                }
+            }
+            Err(err) => eprintln!("khapun: history not trimmed to the new size: {err}"),
         }
     }
     if next.retention_days != previous.retention_days {
         apply_retention(&app);
     }
+    settings_changed(&app, &next);
     Ok(next)
 }
 
@@ -533,7 +671,10 @@ pub fn launch_at_login_changed(app: &AppHandle, enabled: bool) {
         launch_at_login: enabled,
         ..state.settings()
     };
-    let _ = state.save_settings(next);
+    match state.save_settings(next.clone()) {
+        Ok(()) => settings_changed(app, &next),
+        Err(err) => eprintln!("khapun: launch at login not saved: {err}"),
+    }
 }
 
 #[tauri::command]
@@ -541,18 +682,45 @@ pub fn permission_status(state: State<'_, AppState>) -> Vec<PermissionStatus> {
     permissions::statuses(state.secrets.as_ref())
 }
 
-#[tauri::command]
-pub fn open_permission(kind: PermissionKind) {
-    permissions::open(kind);
+/// Accessibility opens System Settings. Keychain reads or creates the history
+/// key, so the OS prompt appears on the Permissions step, then encrypts if
+/// the setting is on; a refusal leaves History unencrypted and the setting
+/// unchanged. Async: the keychain may show a prompt.
+#[tauri::command(async)]
+pub fn open_permission(app: AppHandle, state: State<'_, AppState>, kind: PermissionKind) {
+    if kind == PermissionKind::Accessibility {
+        permissions::open(kind);
+        return;
+    }
+    let on = state.settings().encrypt_history;
+    let result = state
+        .store()
+        .and_then(|mut store| keychain_step(&mut store, state.secrets.as_ref(), on));
+    if let Err(err) = result {
+        eprintln!("khapun: keychain step: {err}");
+    }
+    permissions::forget_keychain_probe();
+    // A locked history may have just been unlocked.
+    notify_changed(&app);
 }
 
-#[tauri::command]
-pub fn complete_onboarding(state: State<'_, AppState>) -> Result<(), String> {
+/// Mark onboarding done, then apply encryption if the Keychain step was
+/// skipped (the key is created here then). Async: the keychain may prompt.
+#[tauri::command(async)]
+pub fn complete_onboarding(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let next = Settings {
         onboarded: true,
         ..state.settings()
     };
-    state.save_settings(next)
+    state.save_settings(next.clone())?;
+    let applied = state.store().and_then(|mut store| {
+        apply_encryption(&mut store, state.secrets.as_ref(), next.encrypt_history)
+    });
+    if let Err(err) = applied {
+        eprintln!("khapun: history encryption setting not applied: {err}");
+    }
+    settings_changed(&app, &next);
+    Ok(())
 }
 
 /// Delete every History entry except favorites.
@@ -563,26 +731,51 @@ pub fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     Ok(())
 }
 
-/// `encrypted` is what the store actually does, so a refused keychain at
-/// launch shows as "off" even when the setting is on.
-#[tauri::command]
-pub fn security_stats(state: State<'_, AppState>) -> SecurityStats {
-    SecurityStats {
-        blocked_copies: state.flags.blocked_count(),
-        encrypted: state.store().is_ok_and(|store| store.encrypted()),
+/// "Start a fresh history": every row goes, favorites included (see
+/// [`reset_store`]). The way out of "history-locked".
+#[tauri::command(async)]
+pub fn reset_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let encrypt = state.settings().encrypt_history;
+    reset_store(&mut *state.store()?, state.secrets.as_ref(), encrypt)?;
+    notify_changed(&app);
+    Ok(())
+}
+
+/// `encrypted` is what the store actually does, so a refused keychain shows
+/// as "off" even when the setting is on. "history-locked" while locked.
+fn stats(state: &AppState) -> Result<SecurityStats, String> {
+    let store = state.store()?;
+    if store.locked() {
+        return Err(to_ipc(StoreError::Locked));
     }
+    Ok(SecurityStats {
+        blocked_copies: state.flags.blocked_count(),
+        encrypted: store.encrypted(),
+        locked: store.locked(),
+    })
+}
+
+#[tauri::command]
+pub fn security_stats(state: State<'_, AppState>) -> Result<SecurityStats, String> {
+    stats(&state)
 }
 
 /// Rewrite the history encrypted or plain, then remember the choice. Async:
 /// the keychain may show a prompt.
 #[tauri::command(async)]
-pub fn set_encryption(state: State<'_, AppState>, enabled: bool) -> Result<SecurityStats, String> {
+pub fn set_encryption(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<SecurityStats, String> {
     apply_encryption(&mut *state.store()?, state.secrets.as_ref(), enabled)?;
-    state.save_settings(Settings {
+    let next = Settings {
         encrypt_history: enabled,
         ..state.settings()
-    })?;
-    Ok(security_stats(state))
+    };
+    state.save_settings(next.clone())?;
+    settings_changed(&app, &next);
+    stats(&state)
 }
 
 pub fn window_label(label: WindowLabel) -> &'static str {
@@ -882,5 +1075,281 @@ mod tests {
     fn entry_text_returns_plain_content() {
         let (store, secrets, id) = setup("plain");
         assert_eq!(entry_text(&store, &secrets, id).unwrap(), "plain");
+    }
+
+    /// An encrypted store with a favorite secret, closed and reopened plain
+    /// (as at launch, before the key is read).
+    fn encrypted_then_reopened(secrets: &InMemorySecretStore) -> (Store, i64) {
+        let (mut store, _, id) = setup("private");
+        let fav = store.record("favorite").unwrap().id;
+        store.toggle_favorite(fav).unwrap();
+        make_secret(&mut store, secrets, fav).unwrap();
+        apply_encryption(&mut store, secrets, true).unwrap();
+        assert!(store.has_encrypted_rows().unwrap());
+        store.lock();
+        (store, id)
+    }
+
+    #[test]
+    fn missing_key_locks_the_history_without_making_a_new_one() {
+        let secrets = InMemorySecretStore::default();
+        let (mut store, _) = encrypted_then_reopened(&secrets);
+        secrets.delete("history-key").unwrap();
+
+        let err = unlock_and_apply(&mut store, &secrets, true).unwrap_err();
+        assert_eq!(err, crate::ipc::HISTORY_LOCKED);
+        assert!(store.locked());
+        assert_eq!(secrets.get("history-key"), Err(SecretError::NotFound));
+        assert_eq!(
+            store.list(&favorites_query()).unwrap_err().to_string(),
+            "history-locked"
+        );
+        // New copies are refused rather than written under another key.
+        assert!(record_copy(&mut store, &secrets, copied("new", false), 10).is_err());
+        assert!(record_copy(&mut store, &secrets, copied("new", true), 10).is_err());
+        // Retrying the keychain step does not create a key either.
+        assert!(keychain_step(&mut store, &secrets, true).is_err());
+        assert_eq!(secrets.get("history-key"), Err(SecretError::NotFound));
+    }
+
+    #[test]
+    fn refused_or_wrong_key_locks_and_the_right_one_unlocks() {
+        let secrets = InMemorySecretStore::default();
+        let (mut store, id) = encrypted_then_reopened(&secrets);
+        assert!(unlock_and_apply(&mut store, &BrokenSecretStore, true).is_err());
+        assert!(store.locked());
+
+        let other = InMemorySecretStore::default();
+        Cipher::create(&other).unwrap();
+        assert!(unlock_and_apply(&mut store, &other, true).is_err());
+        assert!(store.locked());
+
+        unlock_and_apply(&mut store, &secrets, true).unwrap();
+        assert!(!store.locked());
+        assert_eq!(store.get(id).unwrap().content, "private");
+    }
+
+    #[test]
+    fn reset_deletes_everything_and_continues_under_a_new_key() {
+        let secrets = InMemorySecretStore::default();
+        let (mut store, _) = encrypted_then_reopened(&secrets);
+        let old_key = secrets.get("history-key").unwrap();
+        assert_eq!(secrets.values_len(), 2);
+
+        reset_store(&mut store, &secrets, true).unwrap();
+        assert!(!store.locked());
+        assert!(store.encrypted());
+        assert!(history(&store).is_empty());
+        assert!(store.list(&favorites_query()).unwrap().is_empty());
+        assert_ne!(secrets.get("history-key").unwrap(), old_key);
+        // Only the new history key is left in the keychain.
+        assert_eq!(secrets.values_len(), 1);
+        record_copy(&mut store, &secrets, copied("fresh", false), 10).unwrap();
+        assert_eq!(history(&store)[0].content, "fresh");
+    }
+
+    #[test]
+    fn reset_with_a_refusing_keychain_continues_unencrypted() {
+        let secrets = InMemorySecretStore::default();
+        let (mut store, _) = encrypted_then_reopened(&secrets);
+        reset_store(&mut store, &BrokenSecretStore, true).unwrap();
+        assert!(!store.locked());
+        assert!(!store.encrypted());
+    }
+
+    #[test]
+    fn keychain_step_creates_the_key_and_encrypts_when_on() {
+        let (mut store, secrets, id) = setup("plain text");
+        keychain_step(&mut store, &secrets, false).unwrap();
+        assert!(secrets.get("history-key").is_ok());
+        assert!(!store.encrypted());
+
+        keychain_step(&mut store, &secrets, true).unwrap();
+        assert!(store.encrypted());
+        assert!(store.has_encrypted_rows().unwrap());
+        assert_eq!(store.get(id).unwrap().content, "plain text");
+    }
+
+    #[test]
+    fn keychain_refusal_leaves_history_plain_and_unlocked() {
+        let (mut store, _, id) = setup("plain text");
+        assert!(keychain_step(&mut store, &BrokenSecretStore, true).is_err());
+        assert!(!store.encrypted());
+        assert!(!store.locked());
+        assert_eq!(store.get(id).unwrap().content, "plain text");
+    }
+
+    #[test]
+    fn evicted_secrets_leave_the_keychain() {
+        let mut store = Store::open_in_memory().unwrap();
+        let secrets = InMemorySecretStore::default();
+        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
+        assert_eq!(secrets.values_len(), 1);
+        record_copy(&mut store, &secrets, copied("next", false), 1).unwrap();
+        assert_eq!(history(&store).len(), 1);
+        assert_eq!(secrets.values_len(), 0);
+    }
+
+    /// A store whose triggers log every content and hash ever written.
+    fn store_logging_writes() -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "khapun-secret-copy-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        drop(Store::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE written (value TEXT);
+                 CREATE TRIGGER log_insert AFTER INSERT ON entries BEGIN
+                     INSERT INTO written VALUES (new.content), (new.content_hash);
+                 END;
+                 CREATE TRIGGER log_update AFTER UPDATE ON entries BEGIN
+                     INSERT INTO written VALUES (new.content), (new.content_hash);
+                 END;",
+            )
+            .unwrap();
+        (Store::open(&path).unwrap(), path)
+    }
+
+    fn written(path: &std::path::Path, value: &str) -> bool {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM written WHERE value = ?1)",
+                [value],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn secret_copies_never_reach_the_database() {
+        let (mut store, path) = store_logging_writes();
+        let secrets = InMemorySecretStore::default();
+        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
+        record_copy(&mut store, &secrets, copied("plain copy", false), 10).unwrap();
+        let entry = history(&store)[1].clone();
+        assert!(entry.is_secret);
+        assert_eq!(entry_text(&store, &secrets, entry.id).unwrap(), "hunter2");
+        drop(store);
+
+        assert!(written(&path, "plain copy"), "the triggers log writes");
+        assert!(!written(&path, "hunter2"));
+        assert!(!written(&path, &crate::store::content_hash("hunter2")));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Records each step; the ones listed in `refuse` fail.
+    #[derive(Default)]
+    struct FakeSteps {
+        refuse: Vec<&'static str>,
+        calls: Vec<String>,
+        saved: Option<Settings>,
+    }
+
+    impl FakeSteps {
+        fn step(&mut self, call: String) -> Result<(), String> {
+            let refused = self.refuse.contains(&call.as_str());
+            self.calls.push(call);
+            if refused {
+                Err("refused".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl SettingsSteps for FakeSteps {
+        fn hotkeys(&mut self, settings: &Settings) -> Result<(), String> {
+            self.step(format!("hotkeys {}", settings.hotkey_history))
+        }
+        fn autostart(&mut self, enabled: bool) -> Result<(), String> {
+            self.step(format!("autostart {enabled}"))
+        }
+        fn save(&mut self, settings: &Settings) -> Result<(), String> {
+            self.saved = Some(settings.clone());
+            self.step("save".into())
+        }
+    }
+
+    fn requested() -> Settings {
+        Settings {
+            hotkey_history: "CmdOrCtrl+Shift+H".into(),
+            launch_at_login: true,
+            encrypt_history: false,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn settings_apply_hotkeys_then_autostart_then_save_and_keep_encryption() {
+        let mut steps = FakeSteps::default();
+        let next = commit_settings(&mut steps, &Settings::default(), requested()).unwrap();
+        assert_eq!(
+            steps.calls,
+            ["hotkeys CmdOrCtrl+Shift+H", "autostart true", "save"]
+        );
+        assert!(next.encrypt_history);
+        assert!(steps.saved.unwrap().encrypt_history);
+    }
+
+    #[test]
+    fn refused_hotkey_stops_before_autostart_and_save() {
+        let mut steps = FakeSteps {
+            refuse: vec!["hotkeys CmdOrCtrl+Shift+H"],
+            ..Default::default()
+        };
+        assert!(commit_settings(&mut steps, &Settings::default(), requested()).is_err());
+        assert_eq!(steps.calls, ["hotkeys CmdOrCtrl+Shift+H"]);
+    }
+
+    #[test]
+    fn refused_autostart_restores_hotkeys_and_saves_nothing() {
+        let mut steps = FakeSteps {
+            refuse: vec!["autostart true"],
+            ..Default::default()
+        };
+        assert!(commit_settings(&mut steps, &Settings::default(), requested()).is_err());
+        assert_eq!(
+            steps.calls,
+            [
+                "hotkeys CmdOrCtrl+Shift+H",
+                "autostart true",
+                "hotkeys CmdOrCtrl+Shift+V"
+            ]
+        );
+        assert!(steps.saved.is_none());
+    }
+
+    #[test]
+    fn failed_save_undoes_autostart_and_hotkeys() {
+        let mut steps = FakeSteps {
+            refuse: vec!["save"],
+            ..Default::default()
+        };
+        assert!(commit_settings(&mut steps, &Settings::default(), requested()).is_err());
+        assert_eq!(
+            steps.calls,
+            [
+                "hotkeys CmdOrCtrl+Shift+H",
+                "autostart true",
+                "save",
+                "autostart false",
+                "hotkeys CmdOrCtrl+Shift+V"
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_settings_touch_nothing() {
+        let mut steps = FakeSteps::default();
+        let bad = Settings {
+            history_cap: 5,
+            ..requested()
+        };
+        assert!(commit_settings(&mut steps, &Settings::default(), bad).is_err());
+        assert!(steps.calls.is_empty());
     }
 }

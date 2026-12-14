@@ -42,14 +42,22 @@ fn platform_frontmost_app_name() -> Option<String> {
             &mut length,
         )
         .ok()
-        .then(|| String::from_utf16(&buffer[..length as usize]).ok())
-        .flatten();
+        .and_then(|()| String::from_utf16(&buffer[..length as usize]).ok());
         let _ = CloseHandle(process);
         image_name.and_then(|path| Path::new(&path).file_stem()?.to_str().map(str::to_owned))
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// The focused X11 window's process name (`/proc/<pid>/comm`, e.g.
+/// "keepassxc"). Under Wayland only apps running through XWayland are seen.
+#[cfg(target_os = "linux")]
+fn platform_frontmost_app_name() -> Option<String> {
+    let pid = crate::x11::active_window_pid()?;
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn platform_frontmost_app_name() -> Option<String> {
     None
 }
