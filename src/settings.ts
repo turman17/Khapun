@@ -1,2 +1,482 @@
-// Placeholder entry so Vite builds the settings window; replaced in task C2.
-export {};
+// Settings window: left nav with Hotkeys, General, Security, Permissions, About.
+// Every control saves on change; a backend error shows under the field and the
+// control reverts to the last accepted value.
+import { DEFAULT_SETTINGS, SEPARATORS, type Separator, type Settings } from "./ipc";
+import { acceleratorFromKey, formatAccelerator } from "./hotkey";
+import { SettingsModel, currentOs, el, errorText, fieldRow, keyCapsEl, loadBackend, permissionCards, showError, switchEl } from "./form";
+import { showToast } from "./toast";
+
+const root = document.getElementById("app");
+if (!root) throw new Error("#app missing");
+
+const { api } = await loadBackend();
+const os = currentOs();
+const mac = os === "mac";
+const model = new SettingsModel(api, await api.getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)));
+const cards = permissionCards(api);
+
+type PageId = "hotkeys" | "general" | "security" | "permissions" | "about";
+
+/** Run when a section is opened / left (polling, fresh counters). */
+const onShow = new Map<PageId, () => void>([["permissions", () => cards.start()]]);
+const onHide = new Map<PageId, () => void>([["permissions", () => cards.stop()]]);
+
+/** Save a patch; show the outcome under the field. Resolves to whether it was accepted. */
+async function save(patch: Partial<Settings>, error: HTMLElement): Promise<boolean> {
+  const message = await model.save(patch);
+  showError(error, message);
+  return message === null;
+}
+
+function toggleRow(title: string, hint: string, key: "launchAtLogin" | "honourConcealed" | "ignoredAsSecret"): HTMLElement {
+  let error: HTMLElement | null = null;
+  const toggle = switchEl(title, model.current[key], (on) => (error ? save({ [key]: on }, error) : Promise.resolve(false)));
+  const field = fieldRow(title, hint, toggle);
+  error = field.error;
+  return field.row;
+}
+
+function section(heading: string, ...children: HTMLElement[]): HTMLElement {
+  const box = el("div", "group-box");
+  box.append(...children);
+  const wrap = el("div", "section");
+  wrap.append(el("h2", "section-heading", heading), box);
+  return wrap;
+}
+
+// ---- Hotkeys ----
+
+type HotkeyKey = "hotkeyHistory" | "hotkeyFavorites" | "hotkeyPasteLast";
+
+const HOTKEY_NAMES: Record<HotkeyKey, string> = {
+  hotkeyHistory: "History",
+  hotkeyFavorites: "Favorites",
+  hotkeyPasteLast: "Paste last entry",
+};
+
+function recorder(key: HotkeyKey, hint: string, optional: boolean): HTMLElement {
+  const field = el("button", "recorder");
+  field.type = "button";
+  const controls = el("div", "recorder-wrap");
+  controls.append(field);
+  const row = fieldRow(HOTKEY_NAMES[key], hint, controls);
+  let recording = false;
+
+  const render = (): void => {
+    const value = model.current[key];
+    field.classList.toggle("recording", recording);
+    if (recording) {
+      field.replaceChildren(el("span", "recorder-prompt", "Type shortcut…"));
+      field.setAttribute("aria-label", `${HOTKEY_NAMES[key]}: recording, press Esc to cancel`);
+    } else if (value) {
+      field.replaceChildren(keyCapsEl(value, mac));
+      field.setAttribute("aria-label", `${HOTKEY_NAMES[key]}: ${formatAccelerator(value, mac)}, click to change`);
+    } else {
+      field.replaceChildren(el("span", "recorder-prompt", "Record shortcut"));
+      field.setAttribute("aria-label", `${HOTKEY_NAMES[key]}: none, click to record`);
+    }
+    if (clear) clear.hidden = recording || !value;
+  };
+
+  const commit = (value: string | null): void => {
+    recording = false;
+    field.disabled = true;
+    render();
+    void save({ [key]: value }, row.error).finally(() => {
+      field.disabled = false;
+      render();
+    });
+  };
+
+  let clear: HTMLButtonElement | null = null;
+  if (optional) {
+    clear = el("button", "button small", "Clear");
+    clear.type = "button";
+    clear.addEventListener("click", () => commit(null));
+    controls.append(clear);
+  }
+
+  field.addEventListener("click", () => {
+    recording = !recording;
+    showError(row.error, null);
+    render();
+  });
+  field.addEventListener("blur", () => {
+    recording = false;
+    render();
+  });
+  field.addEventListener("keydown", (e) => {
+    if (!recording) return;
+    // Plain Tab still moves focus (and blur stops recording).
+    if (e.code === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const result = acceleratorFromKey(e, mac);
+    switch (result.kind) {
+      case "pending":
+        return;
+      case "cancel":
+        recording = false;
+        render();
+        return;
+      case "clear":
+        if (optional) commit(null);
+        else showError(row.error, `${HOTKEY_NAMES[key]} needs a shortcut`);
+        return;
+      case "invalid":
+        showError(row.error, result.reason);
+        return;
+      case "accelerator": {
+        const taken = (Object.keys(HOTKEY_NAMES) as HotkeyKey[]).find((k) => k !== key && model.current[k] === result.value);
+        if (taken) {
+          showError(row.error, `Already used for ${HOTKEY_NAMES[taken]}`);
+          return;
+        }
+        commit(result.value);
+      }
+    }
+  });
+
+  render();
+  return row.row;
+}
+
+function hotkeysPage(): HTMLElement {
+  return section(
+    "Hotkeys",
+    recorder("hotkeyHistory", "Opens the clipboard history.", false),
+    recorder("hotkeyFavorites", "Opens the Favorites window.", false),
+    recorder("hotkeyPasteLast", "Pastes entry 1 without opening a window. Optional.", true),
+  );
+}
+
+// ---- General ----
+
+const RETENTION: { label: string; days: number | null }[] = [
+  { label: "Forever", days: null },
+  { label: "7 days", days: 7 },
+  { label: "30 days", days: 30 },
+  { label: "90 days", days: 90 },
+];
+
+const SEPARATOR_LABELS: Record<Separator, string> = {
+  newline: "New line",
+  blankLine: "Blank line",
+  space: "Space",
+  none: "None",
+};
+
+function selectRow<T>(title: string, hint: string, options: { label: string; value: T }[], current: T, patch: (value: T) => Partial<Settings>): HTMLElement {
+  const box = el("select", "select");
+  box.setAttribute("aria-label", title);
+  options.forEach((o, i) => {
+    const opt = el("option", "", o.label);
+    opt.value = String(i);
+    opt.selected = o.value === current;
+    box.append(opt);
+  });
+  const row = fieldRow(title, hint, box);
+  let last = box.value;
+  box.addEventListener("change", () => {
+    const picked = options[Number(box.value)];
+    if (!picked) return;
+    void save(patch(picked.value), row.error).then((ok) => {
+      if (ok) last = box.value;
+      else box.value = last;
+    });
+  });
+  return row.row;
+}
+
+function historySizeRow(): HTMLElement {
+  const input = el("input", "number");
+  input.type = "number";
+  input.min = "100";
+  input.max = "2000";
+  input.step = "100";
+  input.value = String(model.current.historyCap);
+  const row = fieldRow("History size", "Entries kept, from 100 to 2000.", input);
+  input.addEventListener("change", () => {
+    const n = Number(input.value);
+    if (!Number.isInteger(n) || n < 100 || n > 2000) {
+      showError(row.error, "Enter a whole number from 100 to 2000");
+      input.value = String(model.current.historyCap);
+      return;
+    }
+    void save({ historyCap: n }, row.error).then(() => (input.value = String(model.current.historyCap)));
+  });
+  return row.row;
+}
+
+function clearHistoryRow(): HTMLElement {
+  const start = el("button", "button danger", "Clear history…");
+  start.type = "button";
+  const confirm = el("div", "confirm");
+  const cancel = el("button", "button small", "Cancel");
+  const go = el("button", "button small danger-fill", "Clear");
+  cancel.type = "button";
+  go.type = "button";
+  confirm.append(el("span", "confirm-text", "Delete every entry except favorites?"), cancel, go);
+  confirm.hidden = true;
+  const row = fieldRow("Clear history", "Favorites are kept.", start);
+  row.row.append(confirm);
+
+  const reset = (): void => {
+    start.disabled = false;
+    confirm.hidden = true;
+  };
+  start.addEventListener("click", () => {
+    start.disabled = true;
+    confirm.hidden = false;
+    showError(row.error, null);
+    cancel.focus();
+  });
+  cancel.addEventListener("click", reset);
+  go.addEventListener("click", () => {
+    go.disabled = true;
+    api
+      .clearHistory()
+      .then(() => {
+        reset();
+        showToast("History cleared");
+      })
+      .catch((e: unknown) => showError(row.error, errorText(e)))
+      .finally(() => (go.disabled = false));
+  });
+  return row.row;
+}
+
+function generalPage(): HTMLElement {
+  return section(
+    "General",
+    toggleRow("Launch at login", "Start Khapun when you log in.", "launchAtLogin"),
+    historySizeRow(),
+    selectRow(
+      "Keep history for",
+      "Older entries that aren't favorites are removed.",
+      RETENTION.map((r) => ({ label: r.label, value: r.days })),
+      model.current.retentionDays,
+      (days) => ({ retentionDays: days }),
+    ),
+    selectRow(
+      "Default separator",
+      "Put between entries when several are pasted.",
+      SEPARATORS.map((sep) => ({ label: SEPARATOR_LABELS[sep], value: sep })),
+      model.current.defaultSeparator,
+      (sep) => ({ defaultSeparator: sep }),
+    ),
+    clearHistoryRow(),
+  );
+}
+
+// ---- Security ----
+
+const KEY_LOCATIONS: Record<typeof os, string> = {
+  mac: "Key in macOS Keychain.",
+  windows: "Key in Windows Credential Manager.",
+  linux: "Key in Secret Service.",
+};
+
+function encryptionRow(): HTMLElement {
+  const confirm = el("div", "confirm");
+  const cancel = el("button", "button small", "Cancel");
+  const go = el("button", "button small danger-fill", "Turn off");
+  cancel.type = "button";
+  go.type = "button";
+  confirm.append(el("span", "confirm-text", "Rewrite history as plain text?"), cancel, go);
+  confirm.hidden = true;
+
+  let row: ReturnType<typeof fieldRow> | null = null;
+  let pending: ((ok: boolean) => void) | null = null;
+
+  const apply = async (on: boolean): Promise<boolean> => {
+    try {
+      const stats = await api.setEncryption(on);
+      model.current = { ...model.current, encryptHistory: stats.encrypted };
+      if (row) showError(row.error, null);
+      return stats.encrypted === on;
+    } catch (e) {
+      if (row) showError(row.error, errorText(e));
+      return false;
+    }
+  };
+
+  const toggle = switchEl("Encrypt history", model.current.encryptHistory, (on) => {
+    if (on) return apply(true);
+    // Turning off asks first; the switch waits for the answer.
+    confirm.hidden = false;
+    cancel.focus();
+    return new Promise<boolean>((resolve) => (pending = resolve));
+  });
+  const answer = (yes: boolean): void => {
+    confirm.hidden = true;
+    const done = pending;
+    pending = null;
+    if (!done) return;
+    if (yes) void apply(false).then(done);
+    else done(false);
+  };
+  cancel.addEventListener("click", () => answer(false));
+  go.addEventListener("click", () => answer(true));
+
+  row = fieldRow("Encrypt history", `History on disk is AES-256 encrypted. ${KEY_LOCATIONS[os]}`, toggle);
+  row.row.append(confirm);
+  return row.row;
+}
+
+function ignoredAppsRow(): HTMLElement {
+  const chips = el("div", "chips");
+  const input = el("input", "text");
+  input.type = "text";
+  input.placeholder = "App name";
+  input.setAttribute("aria-label", "App to ignore");
+  const add = el("button", "button small", "Add");
+  add.type = "button";
+  const adder = el("div", "chip-adder");
+  adder.append(input, add);
+
+  const box = el("div", "field field-block");
+  const error = el("div", "field-error");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  const text = el("div", "field-text");
+  text.append(el("div", "field-title", "Ignore copies from these apps"), el("div", "field-hint", "Matched by the name of the app you copied from."));
+  box.append(text, chips, adder, error);
+
+  const render = (): void => {
+    chips.replaceChildren(
+      ...model.current.ignoredApps.map((app) => {
+        const chip = el("span", "chip-app");
+        const remove = el("button", "chip-remove", "×");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `Remove ${app}`);
+        remove.addEventListener("click", () => {
+          void save({ ignoredApps: model.current.ignoredApps.filter((a) => a !== app) }, error).then(render);
+        });
+        chip.append(el("span", "", app), remove);
+        return chip;
+      }),
+    );
+    if (model.current.ignoredApps.length === 0) chips.append(el("span", "field-hint", "No apps ignored."));
+  };
+
+  const addApp = (): void => {
+    const name = input.value.trim();
+    if (name === "") return;
+    if (model.current.ignoredApps.some((a) => a.toLowerCase() === name.toLowerCase())) {
+      showError(error, `${name} is already in the list`);
+      return;
+    }
+    void save({ ignoredApps: [...model.current.ignoredApps, name] }, error).then((ok) => {
+      if (ok) input.value = "";
+      render();
+    });
+  };
+  add.addEventListener("click", addApp);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addApp();
+  });
+
+  render();
+  return box;
+}
+
+function blockedLine(): HTMLElement {
+  const line = el("p", "note");
+  const refresh = (): void => {
+    api
+      .securityStats()
+      .then(({ blockedCopies: n }) => {
+        line.textContent = `Blocked ${n} ${n === 1 ? "copy" : "copies"} from password managers.`;
+      })
+      .catch((e: unknown) => (line.textContent = `Could not read the blocked count: ${errorText(e)}`));
+  };
+  onShow.set("security", refresh);
+  return line;
+}
+
+function securityPage(): HTMLElement {
+  const page = section(
+    "Security",
+    encryptionRow(),
+    toggleRow("Honour concealed clipboard flags", "Skip copies that password managers mark as concealed or transient.", "honourConcealed"),
+    ignoredAppsRow(),
+    toggleRow("Store as Secret instead of ignoring", "Keep copies from ignored apps, but as secrets in the keychain.", "ignoredAsSecret"),
+  );
+  page.append(blockedLine());
+  return page;
+}
+
+// ---- Permissions ----
+
+function permissionsPage(): HTMLElement {
+  const tour = el("button", "button", "Show welcome tour");
+  tour.type = "button";
+  const row = fieldRow("Welcome tour", "The first-run walkthrough, again.", tour);
+  tour.addEventListener("click", () => void api.openWindow("welcome").catch((e: unknown) => showError(row.error, errorText(e))));
+  const page = el("div", "section");
+  const box = el("div", "group-box");
+  box.append(row.row);
+  page.append(el("h2", "section-heading", "Permissions"), cards.root, box);
+  return page;
+}
+
+// ---- About ----
+
+function aboutPage(): HTMLElement {
+  const page = el("div", "section about");
+  const repo = el("p", "selectable", "https://github.com/turman17/khapun");
+  page.append(
+    el("h2", "about-name", "Khapun"),
+    el("p", "about-version", "Version 0.1.0"),
+    el("p", "", "Copy many snippets, pick several by number, paste them all at once. Named after хапун, the Ukrainian grabber spirit."),
+    el("p", "field-hint", "Licensed under GPL-3.0. No network, no telemetry."),
+    repo,
+  );
+  return page;
+}
+
+// ---- shell ----
+
+const PAGES: { id: PageId; label: string; build: () => HTMLElement }[] = [
+  { id: "hotkeys", label: "Hotkeys", build: hotkeysPage },
+  { id: "general", label: "General", build: generalPage },
+  { id: "security", label: "Security", build: securityPage },
+  { id: "permissions", label: "Permissions", build: permissionsPage },
+  { id: "about", label: "About", build: aboutPage },
+];
+
+const nav = el("nav", "side-nav");
+nav.setAttribute("aria-label", "Settings sections");
+const main = el("div", "settings-main");
+const built = new Map<PageId, HTMLElement>();
+let active: PageId | null = null;
+
+function open(id: PageId): void {
+  if (active) onHide.get(active)?.();
+  active = id;
+  for (const button of nav.querySelectorAll<HTMLButtonElement>("button")) {
+    const on = button.dataset.page === id;
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-current", on ? "page" : "false");
+  }
+  let page = built.get(id);
+  if (!page) {
+    page = PAGES.find((p) => p.id === id)?.build() ?? el("div");
+    built.set(id, page);
+  }
+  main.replaceChildren(page);
+  main.scrollTop = 0;
+  onShow.get(id)?.();
+}
+
+for (const p of PAGES) {
+  const button = el("button", "nav-item", p.label);
+  button.type = "button";
+  button.dataset.page = p.id;
+  button.addEventListener("click", () => open(p.id));
+  nav.append(button);
+}
+
+root.replaceChildren(nav, main);
+open("hotkeys");
