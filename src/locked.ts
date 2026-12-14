@@ -1,9 +1,16 @@
-// "History can't be unlocked": shown when the encryption key is gone from the
-// keychain. Used by History, Favorites and Settings › Security. DOM only.
+// A panel replacing the list when the history can't be used at all: either
+// "can't be unlocked" (the encryption key is gone from the keychain) or
+// "newer" (the file was written by a newer Khapun, HISTORY_NEWER). Used by
+// History, Favorites and Settings › Security. DOM only.
 import { svg } from "./icons";
 
 export const LOCKED_TITLE = "History can't be unlocked";
 export const LOCKED_TEXT = "The encryption key is missing from your keychain, so the saved history can't be read.";
+
+export const NEWER_TITLE = "This history was saved by a newer Khapun";
+export const NEWER_TEXT = "Update Khapun to read it, or start a fresh history.";
+
+export type LockedKind = "locked" | "newer";
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -19,22 +26,28 @@ function makeButton(className: string, text: string): HTMLButtonElement {
 }
 
 export interface LockedOptions {
+  /** Which variant to show; defaults to "locked". */
+  kind?: LockedKind;
   /** Calls reset_history; the caller reloads what it shows after. */
   reset(): Promise<void>;
-  /** Calls open_permission("keychain") to retry the saved key; the caller reloads what it shows after. */
-  tryAgain(): Promise<void>;
+  /** Calls open_permission("keychain") to retry the saved key. Omit for "newer": there is no key to retry. */
+  tryAgain?(): Promise<void>;
   /** History and Favorites offer Quit, which only closes the window. */
   quit?(): void;
 }
 
-/** Title, explanation, "Try again", "Start a fresh history" with an inline confirmation, and Quit. */
+/** Title, explanation, "Start a fresh history" with an inline confirmation, and
+ * Quit; "locked" also offers "Try again" when `tryAgain` is given. */
 export function lockedPanel(opts: LockedOptions): HTMLElement {
+  const kind = opts.kind ?? "locked";
   const panel = make("div", "locked");
   panel.setAttribute("role", "alert");
   const actions = make("div", "locked-actions");
-  const tryAgain = makeButton("button", "Try again");
+  const retry = opts.tryAgain;
+  const tryAgain = retry ? makeButton("button", "Try again") : null;
   const fresh = makeButton("button primary", "Start a fresh history");
-  actions.append(tryAgain, fresh);
+  if (tryAgain) actions.append(tryAgain);
+  actions.append(fresh);
   if (opts.quit) {
     const quit = makeButton("button", "Quit");
     quit.addEventListener("click", () => opts.quit?.());
@@ -49,11 +62,10 @@ export function lockedPanel(opts: LockedOptions): HTMLElement {
   const error = make("div", "field-error");
   error.hidden = true;
 
-  tryAgain.addEventListener("click", () => {
+  tryAgain?.addEventListener("click", () => {
     tryAgain.disabled = true;
     error.hidden = true;
-    opts
-      .tryAgain()
+    retry?.()
       .catch((e: unknown) => {
         error.textContent = `Could not unlock: ${e instanceof Error ? e.message : String(e)}`;
         error.hidden = false;
@@ -91,6 +103,8 @@ export function lockedPanel(opts: LockedOptions): HTMLElement {
 
   const icon = make("span", "locked-icon");
   icon.innerHTML = svg("lock");
-  panel.append(icon, make("h2", "locked-title", LOCKED_TITLE), make("p", "locked-text", LOCKED_TEXT), actions, confirm, error);
+  const title = kind === "newer" ? NEWER_TITLE : LOCKED_TITLE;
+  const text = kind === "newer" ? NEWER_TEXT : LOCKED_TEXT;
+  panel.append(icon, make("h2", "locked-title", title), make("p", "locked-text", text), actions, confirm, error);
   return panel;
 }

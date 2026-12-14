@@ -67,6 +67,37 @@ fn migrates_version_one_database_to_source_app_column() {
 }
 
 #[test]
+fn newer_schema_opens_without_touching_entries_and_reset_recovers() {
+    // A schema_version past what this build knows, as if written by a newer
+    // Khapun; `entries` is left minimal (unlike the real columns) to prove
+    // the `Newer` state never queries it.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+         INSERT INTO schema_version (version) VALUES (999);
+         CREATE TABLE entries (id INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+
+    let mut store = Store::from_connection(conn).unwrap();
+    assert!(store.newer());
+    assert!(matches!(store.list(&history("")), Err(StoreError::Newer)));
+    assert!(matches!(store.get(1), Err(StoreError::Newer)));
+    assert!(matches!(store.record("new"), Err(StoreError::Newer)));
+    assert_eq!(
+        StoreError::Newer.to_string(),
+        khapun_lib::ipc::HISTORY_NEWER
+    );
+
+    let evicted = store.reset().unwrap();
+    assert_eq!(evicted, Evicted::default());
+    assert!(!store.newer());
+    assert!(contents(&store, &history("")).is_empty());
+    store.record("fresh").unwrap();
+    assert_eq!(contents(&store, &history("")), ["fresh"]);
+}
+
+#[test]
 fn history_is_newest_first() {
     let mut store = Store::open_in_memory().unwrap();
     for text in ["one", "two", "three"] {

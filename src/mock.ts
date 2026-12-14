@@ -6,7 +6,8 @@
 // every mock tab (localStorage + BroadcastChannel stand in for `settings-changed`);
 // a shortcut ending in X is reported as "Already in use".
 // `?locked=1` makes the history undecryptable until "Start a fresh history".
-import { DEFAULT_SETTINGS, HISTORY_LOCKED, type Entry, type MediaStats, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
+// `?newer=1` makes it look written by a newer Khapun, same way out.
+import { DEFAULT_SETTINGS, HISTORY_LOCKED, HISTORY_NEWER, type Entry, type MediaStats, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -33,6 +34,11 @@ const CHANNEL = "khapun.mock.settings-changed";
 /** `?locked=1` until reset_history ran in this tab session. */
 function mockLocked(): boolean {
   return new URLSearchParams(location.search).get("locked") === "1" && sessionStorage.getItem(RESET_KEY) === null;
+}
+
+/** `?newer=1` until reset_history ran in this tab session. */
+function mockNewer(): boolean {
+  return new URLSearchParams(location.search).get("newer") === "1" && sessionStorage.getItem(RESET_KEY) === null;
 }
 
 function mockReset(): Promise<void> {
@@ -138,6 +144,7 @@ export function mockApi(): Api {
     listEntries({ filter, favoritesOnly }) {
       // Tauri rejects with the bare string.
       if (mockLocked()) return Promise.reject(HISTORY_LOCKED);
+      if (mockNewer()) return Promise.reject(HISTORY_NEWER);
       const q = filter.trim().toLowerCase();
       const base = favoritesOnly ? favorites() : entries;
       return copy(base.filter((e) => q === "" || (!e.isSecret && e.content.toLowerCase().includes(q))));
@@ -295,7 +302,8 @@ export function mockSettingsApi(): SettingsApi {
       return log("complete onboarding");
     },
     clearHistory: () => log("clear history"),
-    securityStats: () => copy<SecurityStats & { locked: boolean }>({ ...stats, locked: mockLocked() }),
+    securityStats: () =>
+      mockNewer() ? Promise.reject(HISTORY_NEWER) : copy<SecurityStats & { locked: boolean }>({ ...stats, locked: mockLocked() }),
     setEncryption(enabled) {
       settings = { ...latest(), encryptHistory: enabled };
       stats.encrypted = enabled;
