@@ -656,3 +656,113 @@ fn unlock_fails_when_rows_are_under_two_keys() {
     assert!(!store.unlock(new_key).unwrap());
     assert!(store.locked());
 }
+
+#[test]
+fn image_rows_round_trip_with_encryption_on() {
+    let path = temp_db("image-encrypted");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    store.record("text").unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+    let image = store
+        .record_image(
+            "hash",
+            std::path::Path::new("/tmp/i.png"),
+            3,
+            2,
+            Some("Preview"),
+        )
+        .unwrap();
+    assert_eq!(image.label.as_deref(), Some("Image 3×2"));
+    assert_eq!(contents(&store, &history("")), ["", "text"]);
+    drop(store);
+
+    // Next launch: the saved key opens every row, images included.
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.unlock(cipher.clone()).unwrap());
+    assert_eq!(store.list(&history("image 3")).unwrap()[0].id, image.id);
+    // Turning encryption off and on again rewrites the image row too.
+    store.set_encryption(false, cipher.clone()).unwrap();
+    assert_eq!(
+        store.get(image.id).unwrap().label.as_deref(),
+        Some("Image 3×2")
+    );
+    store.set_encryption(true, cipher).unwrap();
+    assert_eq!(store.list(&history("")).unwrap().len(), 2);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unlock_repairs_image_rows_written_with_plain_empty_content() {
+    let path = temp_db("image-repair");
+    let cipher = test_cipher();
+    let mut store = Store::open(&path).unwrap();
+    store.record("text").unwrap();
+    store.set_encryption(true, cipher.clone()).unwrap();
+    drop(store);
+    // What the old code wrote: enc = 1, label encrypted, content ''.
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    disk.execute(
+        "INSERT INTO entries (content, content_hash, created_at, last_used_at, label, enc, kind, media_path, width, height)
+         VALUES ('', 'image:old', '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z', ?1, 1, 'image', '/tmp/old.png', 4, 4)",
+        [cipher.encrypt("Image 4×4")],
+    )
+    .unwrap();
+    drop(disk);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.unlock(cipher.clone()).unwrap());
+    assert_eq!(store.list(&history("")).unwrap().len(), 2);
+    drop(store);
+    let disk = rusqlite::Connection::open(&path).unwrap();
+    let content: String = disk
+        .query_row(
+            "SELECT content FROM entries WHERE content_hash = 'image:old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cipher.decrypt(&content).unwrap(), "");
+    drop(disk);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn recopied_image_keeps_a_user_label_but_refreshes_an_automatic_one() {
+    let mut store = Store::open_in_memory().unwrap();
+    let path = std::path::Path::new("/tmp/a.png");
+    let entry = store
+        .record_image("same", path, 2, 2, Some("Preview"))
+        .unwrap();
+    store.set_label(entry.id, Some("Logo final")).unwrap();
+    let again = store
+        .record_image("same", path, 2, 2, Some("Preview"))
+        .unwrap();
+    assert_eq!(again.label.as_deref(), Some("Logo final"));
+
+    let other = store
+        .record_image("other", path, 5, 6, Some("Preview"))
+        .unwrap();
+    let again = store
+        .record_image("other", path, 5, 6, Some("Screenshot"))
+        .unwrap();
+    assert_eq!(again.id, other.id);
+    assert!(again.label.unwrap().starts_with("Screenshot "));
+}
+
+#[test]
+fn screenshot_tools_are_recognised_by_name() {
+    use khapun_lib::store::is_screenshot_source;
+    for app in [
+        "screencaptureui",
+        "Screenshot",
+        "Screen Shot",
+        "SnippingTool",
+        "gnome-screenshot",
+    ] {
+        assert!(is_screenshot_source(Some(app)), "{app}");
+    }
+    assert!(!is_screenshot_source(Some("Safari")));
+    assert_eq!(is_screenshot_source(None), cfg!(target_os = "macos"));
+}

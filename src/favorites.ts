@@ -35,11 +35,16 @@ const view = mountList({
     return [
       ...kindActions(entry),
       { kind: "item", label: "Edit label", run: () => editLabel(entry) },
-      {
-        kind: "item",
-        label: entry.isSecret ? "Stop keeping as secret" : "Keep as secret",
-        run: () => call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"),
-      },
+      // Secret is text-only: an image's pixels stay in its file.
+      ...(entry.kind === "image"
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              label: entry.isSecret ? "Stop keeping as secret" : "Keep as secret",
+              run: () => call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"),
+            },
+          ]),
       { kind: "item", label: moveLabel("Move up"), disabled: filtering || index <= 0, run: () => call(api.moveEntry(entry.id, "up"), "Could not move") },
       {
         kind: "item",
@@ -68,6 +73,7 @@ const view = mountList({
     secret.setAttribute("aria-label", "Keep as secret");
     secret.addEventListener("mousedown", (e) => e.preventDefault());
     secret.addEventListener("click", () => call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"));
+    if (entry.kind === "image") return [{ label: "Label", value: label }];
     return [
       { label: "Label", value: label },
       { label: "Secret", value: secret },

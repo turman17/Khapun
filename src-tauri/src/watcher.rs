@@ -1,7 +1,9 @@
-//! Clipboard watcher: polls the system clipboard for text and reports each new
-//! copy once. The paste engine marks its own write with [`WatcherFlags::expect_own_write`]
-//! so that text is not recorded; the tray toggles `paused`.
+//! Clipboard watcher: polls the system clipboard for text, file lists and
+//! images and reports each new copy once. The paste engine marks its own
+//! writes with [`WatcherFlags::expect_own_write`] / [`WatcherFlags::expect_own_image`]
+//! so they are not recorded; the tray toggles `paused`.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,14 +12,23 @@ use std::time::Duration;
 use crate::classify::{self, Classification};
 use crate::clipboard_meta::{ClipboardMeta, Concealment, OsClipboardMeta};
 use crate::ipc::EntryKind;
+use crate::media::image_hash;
 use crate::store::content_hash;
-use sha2::{Digest, Sha256};
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Without a clipboard change counter (Linux), file lists and images are
+/// read every this many polls only (and right after text disappears):
+/// decoding a screenshot 4 times a second would keep a core busy.
+const MEDIA_RECHECK_POLLS: u32 = 8;
 
 pub trait ClipboardSource {
     fn read_text(&mut self) -> Option<String>;
     fn read_image(&mut self) -> Option<ImageData> {
+        None
+    }
+    /// Files copied in Finder/Explorer/a file manager (not their names as text).
+    fn read_files(&mut self) -> Option<Vec<PathBuf>> {
         None
     }
 }
@@ -44,16 +55,20 @@ impl ClipboardSource for ArboardSource {
     }
     fn read_image(&mut self) -> Option<ImageData> {
         let image = self.0.get_image().ok()?;
-        let hash = Sha256::digest(image.bytes.as_ref())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         Some(ImageData {
+            hash: image_hash(&image.bytes),
             rgba: image.bytes.into_owned(),
             width: image.width as u32,
             height: image.height as u32,
-            hash,
         })
+    }
+    /// public.file-url on macOS, CF_HDROP on Windows, text/uri-list on Linux.
+    fn read_files(&mut self) -> Option<Vec<PathBuf>> {
+        self.0
+            .get()
+            .file_list()
+            .ok()
+            .filter(|files| !files.is_empty())
     }
 }
 
@@ -90,9 +105,19 @@ pub struct WatcherFlags {
     pub paused: AtomicBool,
     pub blocked: AtomicU64,
     config: Mutex<WatcherConfig>,
-    /// Hash of the text the paste engine is about to write; the watcher skips
-    /// that one change and clears the marker.
-    own_write: Mutex<Option<String>>,
+    /// What the paste engine is about to write; the watcher skips that one
+    /// change and clears the marker.
+    own_write: Mutex<Option<OwnWrite>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OwnWrite {
+    /// Hash of the text.
+    Text(String),
+    /// An image. Not matched by hash: the OS stores it in its own format
+    /// (premultiplied alpha), so the pixels read back may differ from those
+    /// written; the next image change is ours.
+    Image,
 }
 
 impl WatcherFlags {
@@ -113,14 +138,19 @@ impl WatcherFlags {
 
     /// Mark `text` as our own clipboard write so it is not recorded.
     pub fn expect_own_write(&self, text: &str) {
-        *self.lock_own_write() = Some(content_hash(text));
+        *self.lock_own_write() = Some(OwnWrite::Text(content_hash(text)));
+    }
+
+    /// Mark the next image change as our own write so it is not recorded.
+    pub fn expect_own_image(&self) {
+        *self.lock_own_write() = Some(OwnWrite::Image);
     }
 
     pub fn clear_own_write(&self) {
         *self.lock_own_write() = None;
     }
 
-    fn lock_own_write(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn lock_own_write(&self) -> std::sync::MutexGuard<'_, Option<OwnWrite>> {
         self.own_write.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -140,6 +170,8 @@ pub struct Watcher {
     blocked_without_token: bool,
     last_change_token: Option<u64>,
     last_image_hash: Option<String>,
+    /// Polls since media was last read, when there is no change token.
+    media_polls: u32,
 }
 
 impl Watcher {
@@ -150,6 +182,7 @@ impl Watcher {
             blocked_without_token: false,
             last_change_token: None,
             last_image_hash: None,
+            media_polls: 0,
         }
     }
 
@@ -214,22 +247,23 @@ impl Watcher {
         if token.is_some() && token == self.last_change_token {
             return None;
         }
-        if token.is_some() {
-            self.last_change_token = token;
-        }
         let config = self.flags.config();
-        if config.honour_concealed {
-            match meta.concealed() {
-                Concealment::Concealed => {
-                    self.count_blocked(meta);
-                    *last_hash = None;
-                    self.flags.clear_own_write();
-                    return None;
-                }
-                // Fail closed: do not read; the next poll checks again.
-                Concealment::Unknown => return None,
-                Concealment::Plain => {}
-            }
+        let concealed = if config.honour_concealed {
+            meta.concealed()
+        } else {
+            Concealment::Plain
+        };
+        // Fail closed: do not read, and keep the change unseen so the next
+        // poll checks it again.
+        if concealed == Concealment::Unknown {
+            return None;
+        }
+        self.last_change_token = token;
+        if concealed == Concealment::Concealed {
+            self.count_blocked(meta);
+            *last_hash = None;
+            self.flags.clear_own_write();
+            return None;
         }
         let ignored = source_app
             .as_deref()
@@ -241,45 +275,59 @@ impl Watcher {
             return None;
         }
         self.clear_blocked_marker();
-        let Some(text) = source.read_text().filter(|text| !text.trim().is_empty()) else {
+        let text = source.read_text().filter(|text| !text.trim().is_empty());
+        // Without a change token, reading the file list on every poll with
+        // text would be a round trip to the owner each time; Linux file
+        // managers put the paths in the text anyway.
+        let media_due = text.is_none() && self.media_due(token);
+        let files = if media_due || (text.is_some() && token.is_some()) {
+            source.read_files()
+        } else {
+            None
+        };
+        if text.is_some() {
+            self.media_polls = 0;
+        }
+        // Finder puts the file names in the text and the paths in the file
+        // list; Explorer puts only the list.
+        let files = files.filter(|files| text.as_deref().is_none_or(|t| names_files(t, files)));
+        let (text, kind) = match files {
+            Some(files) => (Some(join_paths(&files)), Some(EntryKind::File)),
+            None => (text, None),
+        };
+        let Some(text) = text else {
             *last_hash = None;
-            let image = source.read_image()?;
-            if self.last_image_hash.as_deref() == Some(&image.hash)
-                || self.flags.paused.load(Ordering::SeqCst)
-            {
+            if !media_due {
                 return None;
             }
-            self.last_image_hash = Some(image.hash.clone());
-            return Some(NewClip {
-                kind: EntryKind::Image,
-                text: String::new(),
-                image: Some(image),
-                source_app,
-                as_secret: ignored && config.ignored_as_secret,
-            });
+            return self.poll_image(source, source_app, ignored, &config);
         };
         self.last_image_hash = None;
         let hash = content_hash(&text);
         let mut own_write = self.flags.lock_own_write();
+        let own_hash = |own: &Option<OwnWrite>| match own {
+            Some(OwnWrite::Text(own)) => own == &hash,
+            _ => false,
+        };
         if last_hash.as_deref() == Some(hash.as_str()) {
-            if own_write.as_deref() == Some(hash.as_str()) {
+            if own_hash(&own_write) {
                 *own_write = None;
             }
             return None;
         }
-        *last_hash = Some(hash);
-        if own_write.take() == *last_hash {
+        *last_hash = Some(hash.clone());
+        if own_hash(&own_write.take()) {
             return None;
         }
         drop(own_write);
-        if self.flags.paused.load(Ordering::SeqCst) || text.trim().is_empty() {
+        if self.flags.paused.load(Ordering::SeqCst) {
             return None;
         }
-        let kind = match classify::classify(&text) {
+        let kind = kind.unwrap_or_else(|| match classify::classify(&text) {
             Classification::Text => EntryKind::Text,
             Classification::Link(_) => EntryKind::Link,
             Classification::File(_) => EntryKind::File,
-        };
+        });
         Some(NewClip {
             kind,
             text,
@@ -287,6 +335,53 @@ impl Watcher {
             source_app,
             as_secret: ignored && config.ignored_as_secret,
         })
+    }
+
+    /// The clipboard holds no text: report a new image, unless it is the
+    /// one we just wrote.
+    fn poll_image(
+        &mut self,
+        source: &mut dyn ClipboardSource,
+        source_app: Option<String>,
+        ignored: bool,
+        config: &WatcherConfig,
+    ) -> Option<NewClip> {
+        let image = source.read_image()?;
+        let own = {
+            let mut own_write = self.flags.lock_own_write();
+            match own_write.take() {
+                Some(OwnWrite::Image) => true,
+                // A text marker is stale once something else is copied.
+                _ => false,
+            }
+        };
+        if own
+            || self.last_image_hash.as_deref() == Some(&image.hash)
+            || self.flags.paused.load(Ordering::SeqCst)
+        {
+            self.last_image_hash = Some(image.hash);
+            return None;
+        }
+        self.last_image_hash = Some(image.hash.clone());
+        Some(NewClip {
+            kind: EntryKind::Image,
+            text: String::new(),
+            image: Some(image),
+            source_app,
+            as_secret: ignored && config.ignored_as_secret,
+        })
+    }
+
+    /// Whether to read the file list and image this poll: always after a
+    /// change token moved, else every [`MEDIA_RECHECK_POLLS`] polls (and on
+    /// the first poll after text was on the clipboard).
+    fn media_due(&mut self, token: Option<u64>) -> bool {
+        if token.is_some() {
+            return true;
+        }
+        let due = self.media_polls == 0;
+        self.media_polls = (self.media_polls + 1) % MEDIA_RECHECK_POLLS;
+        due
     }
 
     fn count_blocked(&mut self, meta: &dyn ClipboardMeta) {
@@ -310,6 +405,28 @@ impl Watcher {
         self.last_blocked_token = None;
         self.blocked_without_token = false;
     }
+}
+
+/// Whether every line of `text` is one of `files`, by path or by name.
+fn names_files(text: &str, files: &[PathBuf]) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .all(|line| {
+            files.iter().any(|file| {
+                file.as_os_str() == line
+                    || file.file_name().is_some_and(|name| name == line)
+                    || crate::classify::file_path(line).is_some_and(|path| &path == file)
+            })
+        })
+}
+
+fn join_paths(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|file| file.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct Unconcealed;
@@ -759,5 +876,195 @@ mod tests {
         assert!(watcher
             .poll_once_with(&mut source, &PLAIN, Some("Preview".into()), &mut last)
             .is_none());
+    }
+
+    /// A clipboard with text, files and an image, each optional.
+    #[derive(Default)]
+    struct RichSource {
+        text: Option<String>,
+        files: Option<Vec<PathBuf>>,
+        image: Option<ImageData>,
+        image_reads: usize,
+    }
+
+    impl ClipboardSource for RichSource {
+        fn read_text(&mut self) -> Option<String> {
+            self.text.clone()
+        }
+        fn read_image(&mut self) -> Option<ImageData> {
+            self.image_reads += 1;
+            self.image.clone()
+        }
+        fn read_files(&mut self) -> Option<Vec<PathBuf>> {
+            self.files.clone()
+        }
+    }
+
+    fn image(hash: &str) -> ImageData {
+        ImageData {
+            rgba: vec![1, 2, 3, 4],
+            width: 1,
+            height: 1,
+            hash: hash.into(),
+        }
+    }
+
+    /// Plain clipboard whose change counter is `0`.
+    struct Token(u64);
+
+    impl ClipboardMeta for Token {
+        fn concealed(&self) -> Concealment {
+            Concealment::Plain
+        }
+        fn change_token(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn unknown_concealment_does_not_consume_the_change_token() {
+        struct UnknownAt(u64);
+        impl ClipboardMeta for UnknownAt {
+            fn concealed(&self) -> Concealment {
+                Concealment::Unknown
+            }
+            fn change_token(&self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let (_, mut watcher, mut src, mut last) = setup();
+        src.copy("busy clipboard");
+        assert!(watcher
+            .poll_once_with(&mut Unreadable, &UnknownAt(5), None, &mut last)
+            .is_none());
+        // Same change, now readable: recorded on the retry.
+        assert_eq!(
+            watcher
+                .poll_once_with(&mut src, &Token(5), None, &mut last)
+                .unwrap()
+                .text,
+            "busy clipboard"
+        );
+    }
+
+    #[test]
+    fn own_image_write_is_not_recorded_but_the_next_image_is() {
+        let (flags, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            image: Some(image("pasted")),
+            ..Default::default()
+        };
+        flags.expect_own_image();
+        assert!(watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .is_none());
+        // Same image seen again (e.g. no token on Linux): still not recorded.
+        assert!(watcher
+            .poll_once_with(&mut src, &Token(2), None, &mut last)
+            .is_none());
+        src.image = Some(image("user copy"));
+        let new = watcher
+            .poll_once_with(&mut src, &Token(3), None, &mut last)
+            .unwrap();
+        assert_eq!(new.kind, EntryKind::Image);
+    }
+
+    #[test]
+    fn stale_image_marker_is_dropped_by_a_text_copy() {
+        let (flags, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            text: Some("text".into()),
+            ..Default::default()
+        };
+        flags.expect_own_image();
+        assert!(watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .is_some());
+        src.text = None;
+        src.image = Some(image("user image"));
+        assert!(watcher
+            .poll_once_with(&mut src, &Token(2), None, &mut last)
+            .is_some());
+    }
+
+    #[test]
+    fn finder_copy_is_recorded_as_file_paths_not_the_name() {
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            text: Some("report.pdf".into()),
+            files: Some(vec![PathBuf::from("/Users/x/Downloads/report.pdf")]),
+            // Finder also offers the file icon as an image.
+            image: Some(image("icon")),
+            ..Default::default()
+        };
+        let new = watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .unwrap();
+        assert_eq!(new.kind, EntryKind::File);
+        assert_eq!(new.text, "/Users/x/Downloads/report.pdf");
+        assert_eq!(src.image_reads, 0);
+    }
+
+    #[test]
+    fn explorer_copy_without_text_is_recorded_as_files() {
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            files: Some(vec![
+                PathBuf::from("/a/one.txt"),
+                PathBuf::from("/b/two.txt"),
+            ]),
+            ..Default::default()
+        };
+        let new = watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .unwrap();
+        assert_eq!(new.kind, EntryKind::File);
+        assert_eq!(new.text, "/a/one.txt\n/b/two.txt");
+        assert!(watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .is_none());
+    }
+
+    #[test]
+    fn text_that_is_not_the_file_names_stays_text() {
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            text: Some("some words".into()),
+            files: Some(vec![PathBuf::from("/a/report.pdf")]),
+            ..Default::default()
+        };
+        let new = watcher
+            .poll_once_with(&mut src, &Token(1), None, &mut last)
+            .unwrap();
+        assert_eq!(new.kind, EntryKind::Text);
+        assert_eq!(new.text, "some words");
+    }
+
+    #[test]
+    fn without_a_change_token_images_are_read_only_now_and_then() {
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            image: Some(image("screenshot")),
+            ..Default::default()
+        };
+        assert!(watcher
+            .poll_once_with(&mut src, &PLAIN, None, &mut last)
+            .is_some());
+        for _ in 0..(2 * MEDIA_RECHECK_POLLS) {
+            assert!(watcher
+                .poll_once_with(&mut src, &PLAIN, None, &mut last)
+                .is_none());
+        }
+        assert_eq!(src.image_reads, 3);
+        // Text copied then replaced by an image: read on the next poll.
+        src.text = Some("t".into());
+        assert!(watcher
+            .poll_once_with(&mut src, &PLAIN, None, &mut last)
+            .is_some());
+        src.text = None;
+        src.image = Some(image("next"));
+        assert!(watcher
+            .poll_once_with(&mut src, &PLAIN, None, &mut last)
+            .is_some());
     }
 }

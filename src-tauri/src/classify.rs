@@ -46,12 +46,28 @@ fn is_single_url(text: &str) -> bool {
 }
 
 fn parse_existing_path(text: &str) -> Option<PathBuf> {
-    let path = if let Some(value) = text.strip_prefix("file://") {
-        PathBuf::from(percent_decode(value)?)
+    file_path(text).filter(|path| path.exists())
+}
+
+/// The absolute path a line names: a plain path or a `file://` URL
+/// (percent-decoded). The file need not exist.
+pub fn file_path(line: &str) -> Option<PathBuf> {
+    let line = line.trim();
+    let path = if let Some(value) = line.strip_prefix("file://") {
+        let value = value.strip_prefix("localhost").unwrap_or(value);
+        let value = percent_decode(value)?;
+        // file:///C:/dir → C:/dir
+        #[cfg(target_os = "windows")]
+        let value = if value.starts_with('/') && value.get(2..3) == Some(":") {
+            value[1..].to_owned()
+        } else {
+            value
+        };
+        PathBuf::from(value)
     } else {
-        PathBuf::from(text)
+        PathBuf::from(line)
     };
-    (path.is_absolute() && path.exists()).then_some(path)
+    path.is_absolute().then_some(path)
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -98,5 +114,20 @@ mod tests {
         assert!(matches!(classify(&input), Classification::File(paths) if paths.len() == 2));
         assert_eq!(classify("relative/path"), Classification::Text);
         assert_eq!(classify("/path/that/does/not/exist"), Classification::Text);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn file_urls_become_decoded_paths() {
+        assert_eq!(
+            file_path("file:///Users/x/a%20b.pdf"),
+            Some(PathBuf::from("/Users/x/a b.pdf"))
+        );
+        assert_eq!(
+            file_path("file://localhost/tmp/x"),
+            Some(PathBuf::from("/tmp/x"))
+        );
+        assert_eq!(file_path(" /tmp/x "), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(file_path("relative"), None);
     }
 }

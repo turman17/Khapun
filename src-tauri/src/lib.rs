@@ -52,7 +52,9 @@ pub(crate) fn show_window(app: &AppHandle, label: &str) {
 }
 
 /// Centre `window` in the work area of the monitor under the mouse cursor,
-/// so it opens on the display the user is looking at.
+/// so it opens on the display the user is looking at. The window's size is
+/// taken in logical units (its current monitor may have another scale) and
+/// laid out at the target monitor's scale.
 fn center_on_cursor_monitor(app: &AppHandle, window: &tauri::WebviewWindow) {
     let Ok(cursor) = app.cursor_position() else {
         return;
@@ -60,13 +62,36 @@ fn center_on_cursor_monitor(app: &AppHandle, window: &tauri::WebviewWindow) {
     let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) else {
         return;
     };
-    let Ok(size) = window.outer_size() else {
+    let (Ok(size), Ok(window_scale)) = (window.outer_size(), window.scale_factor()) else {
         return;
     };
+    let size = size.to_logical::<f64>(window_scale);
     let area = monitor.work_area();
-    let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
-    let y = area.position.y + (area.size.height as i32 - size.height as i32) / 2;
-    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    let scale = monitor.scale_factor();
+    let (x, y) = centered(
+        (f64::from(area.position.x), f64::from(area.position.y)),
+        (f64::from(area.size.width), f64::from(area.size.height)),
+        (size.width, size.height),
+        scale,
+    );
+    // macOS positions windows in points; a physical position would be
+    // converted with the scale of the monitor the window is on now.
+    #[cfg(target_os = "macos")]
+    let _ = window.set_position(tauri::LogicalPosition::new(x / scale, y / scale));
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.set_position(tauri::PhysicalPosition::new(
+        x.round() as i32,
+        y.round() as i32,
+    ));
+}
+
+/// Top-left corner, in the monitor's physical pixels, of a window of
+/// `logical` size centred in the work area at `scale`.
+fn centered(position: (f64, f64), area: (f64, f64), logical: (f64, f64), scale: f64) -> (f64, f64) {
+    (
+        position.0 + (area.0 - logical.0 * scale) / 2.0,
+        position.1 + (area.1 - logical.1 * scale) / 2.0,
+    )
 }
 
 /// Hide the window when it is the active one, otherwise bring it up.
@@ -137,12 +162,20 @@ fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
     let app = app.clone();
     watcher::spawn_with_new_text(flags, move |new| {
         let state = app.state::<AppState>();
+        // Encode an image before taking the store lock the windows wait on.
+        let saved = match commands::save_image(&state.data_dir.join("media"), &new) {
+            Ok(saved) => saved,
+            Err(err) => {
+                eprintln!("khapun: copy not recorded: {err}");
+                return;
+            }
+        };
         let Ok(mut store) = state.store.lock() else {
             eprintln!("khapun: copy not recorded: the history database is unavailable");
             return;
         };
         let cap = state.settings().history_cap as usize;
-        let recorded = commands::record_copy(&mut store, state.secrets.as_ref(), new, cap);
+        let recorded = commands::record_copy(&mut store, state.secrets.as_ref(), new, saved, cap);
         drop(store);
         match recorded {
             Ok(()) => commands::notify_changed(&app),
@@ -165,6 +198,8 @@ fn start_retention(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any other thread exists (see `store::init_local_offset`).
+    store::init_local_offset();
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -253,4 +288,23 @@ pub fn run() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centered;
+
+    #[test]
+    fn centres_at_the_target_monitors_scale() {
+        // A 400x300 pt window on a 1x 1920x1080 display right of a 2x laptop.
+        assert_eq!(
+            centered((2880.0, 0.0), (1920.0, 1080.0), (400.0, 300.0), 1.0),
+            (3640.0, 390.0)
+        );
+        // The same window on the 2x laptop (1440x900 pt work area).
+        assert_eq!(
+            centered((0.0, 0.0), (2880.0, 1800.0), (400.0, 300.0), 2.0),
+            (1040.0, 600.0)
+        );
+    }
 }

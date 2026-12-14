@@ -3,7 +3,7 @@
 //! re-query when the list changed. Errors become user-explainable strings here.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,7 +15,9 @@ use crate::ipc::{
     PermissionStatus, SecurityStats, Separator, Settings, WindowLabel, HISTORY_CHANGED,
     SETTINGS_CHANGED,
 };
-use crate::paste::{self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError};
+use crate::paste::{
+    self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError, Written,
+};
 use crate::secrets::{new_secret_key, secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
 use crate::watcher::{NewClip, WatcherConfig, WatcherFlags};
@@ -119,25 +121,39 @@ fn planned_entries(
         .collect()
 }
 
-/// Write our own text to the clipboard without the watcher recording it.
-fn copy_text(
-    text: &str,
+/// Write one paste step to the clipboard without the watcher recording it.
+fn copy_step(
+    step: &paste::Step,
     clipboard: &mut dyn Clipboard,
     flags: &WatcherFlags,
 ) -> Result<(), String> {
-    flags.expect_own_write(text);
-    clipboard.set_text(text).map_err(|err| {
+    paste::write_step(step, clipboard, &mut |written| {
+        mark_own_write(flags, written)
+    })
+    .map_err(|err| {
         // Nothing reached the clipboard, so there is nothing to skip.
         flags.clear_own_write();
         err.to_string()
     })
 }
 
+/// Tell the watcher about each of our own clipboard writes.
+fn mark_own_write(flags: &WatcherFlags, written: Written<'_>) {
+    match written {
+        Written::Text(text) => flags.expect_own_write(text),
+        Written::Image => flags.expect_own_image(),
+    }
+}
+
 /// Move the content into the keychain, then blank it in the database.
+/// Text only: an image's pixels stay in its PNG, so "secret" would protect nothing.
 fn make_secret(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<Entry, String> {
     let entry = store.get(id).map_err(to_ipc)?;
     if entry.is_secret {
         return Ok(entry);
+    }
+    if entry.kind == EntryKind::Image {
+        return Err("images cannot be kept as secret".into());
     }
     let key = secret_key(id);
     secrets.put(&key, &entry.content).map_err(secret_to_ipc)?;
@@ -207,37 +223,61 @@ fn clear_non_favorites(store: &mut Store, secrets: &dyn SecretStore) -> Result<(
     Ok(())
 }
 
+/// An image copy already encoded to its PNG in the media directory.
+pub struct SavedImage {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    hash: String,
+}
+
+/// Encode an image copy to `<media_dir>/<id>.png`. Runs before the store is
+/// locked: encoding a large screenshot takes a while and every window waits
+/// on that lock. `None` for anything that is not an image to keep.
+pub fn save_image(media_dir: &Path, new: &NewClip) -> Result<Option<SavedImage>, String> {
+    if new.kind != EntryKind::Image || new.as_secret {
+        return Ok(None);
+    }
+    let image = new
+        .image
+        .as_ref()
+        .ok_or_else(|| "clipboard image is unavailable".to_string())?;
+    let media = crate::media::MediaStore::new(media_dir).map_err(|e| e.to_string())?;
+    let (path, _) = media
+        .save_png(&image.rgba, image.width, image.height)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(SavedImage {
+        path,
+        width: image.width,
+        height: image.height,
+        hash: image.hash.clone(),
+    }))
+}
+
 /// Store a new clipboard copy (as a secret when the watcher says so: an
-/// ignored app with "record as secret") and trim History to `cap`.
+/// ignored app with "record as secret") and trim History to `cap`. An image
+/// copy needs its PNG from [`save_image`]; it is deleted if the row is not
+/// written.
 pub fn record_copy(
     store: &mut Store,
     secrets: &dyn SecretStore,
     new: NewClip,
+    saved: Option<SavedImage>,
     cap: usize,
 ) -> Result<(), String> {
     if new.kind == EntryKind::Image {
         if new.as_secret {
             return Ok(());
         }
-        let image = new
-            .image
-            .as_ref()
-            .ok_or_else(|| "clipboard image is unavailable".to_string())?;
-        let dir = store
-            .media_dir()
-            .ok_or_else(|| "media storage is unavailable".to_string())?;
-        let media = crate::media::MediaStore::new(dir).map_err(|e| e.to_string())?;
-        let (path, _) = media
-            .save_png(&image.rgba, image.width, image.height)
-            .map_err(|e| e.to_string())?;
+        let saved = saved.ok_or_else(|| "clipboard image is unavailable".to_string())?;
         if let Err(err) = store.record_image(
-            &image.hash,
-            &path,
-            image.width,
-            image.height,
+            &saved.hash,
+            &saved.path,
+            saved.width,
+            saved.height,
             new.source_app.as_deref(),
         ) {
-            let _ = media.delete(&path);
+            let _ = std::fs::remove_file(&saved.path);
             return Err(to_ipc(err));
         }
     } else if new.as_secret {
@@ -263,54 +303,76 @@ pub fn media_stats(state: State<'_, AppState>) -> Result<MediaStats, String> {
 #[tauri::command]
 pub fn clear_images(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let removed = state.store()?.clear_images().map_err(to_ipc)?;
+    forget_secrets(state.secrets.as_ref(), &removed.keychain_refs);
     if removed.rows > 0 {
         notify_changed(&app);
     }
     Ok(())
 }
 
+/// Open a Link entry in the default browser or mail app. Files are never
+/// opened (that could run them); they only get Reveal.
 #[tauri::command]
 pub fn open_entry(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let entry = state.store()?.get(id).map_err(to_ipc)?;
-    let target = match entry.kind {
-        EntryKind::Link => entry.content,
-        EntryKind::File => entry.content.lines().next().unwrap_or_default().to_owned(),
-        _ => return Err("entry cannot be opened".into()),
-    };
-    open_target(&target)
+    if entry.kind != EntryKind::Link {
+        return Err("only links can be opened".into());
+    }
+    open_url(openable_url(&entry.content)?)
 }
 
 #[tauri::command]
 pub fn reveal_entry(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let entry = state.store()?.get(id).map_err(to_ipc)?;
-    let target = if entry.kind == EntryKind::Image {
-        state.store()?.image_path(id).map_err(to_ipc)?
-    } else {
-        entry
+    let store = state.store()?;
+    let entry = store.get(id).map_err(to_ipc)?;
+    let target = match entry.kind {
+        EntryKind::Image => store.image_path(id).map_err(to_ipc)?,
+        EntryKind::File => entry
             .content
             .lines()
-            .next()
-            .map(PathBuf::from)
-            .ok_or_else(|| "entry has no path".to_string())?
+            .find(|line| !line.trim().is_empty())
+            .and_then(crate::classify::file_path)
+            .ok_or_else(|| "entry has no path".to_string())?,
+        _ => return Err("entry has no file to reveal".into()),
     };
+    drop(store);
     reveal_path(&target)
 }
 
-fn open_target(target: &str) -> Result<(), String> {
+/// `content` if it is a single http(s) or mailto URL that can go to the OS
+/// as one argument: no whitespace, control characters or quotes.
+fn openable_url(content: &str) -> Result<&str, String> {
+    let url = content.trim();
+    let lower = url.to_ascii_lowercase();
+    let scheme_ok = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    let plain = !url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"');
+    if scheme_ok && plain {
+        Ok(url)
+    } else {
+        Err("only web and mail links can be opened".into())
+    }
+}
+
+/// Hand `url` to the OS as a single argument; no shell parses it.
+fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let (program, args) = ("open", vec![target]);
+    let program = "open";
     #[cfg(target_os = "linux")]
-    let (program, args) = ("xdg-open", vec![target]);
+    let program = "xdg-open";
     #[cfg(target_os = "windows")]
-    let (program, args) = ("cmd", vec!["/C", "start", "", target]);
+    let program = "explorer";
     std::process::Command::new(program)
-        .args(args)
+        .arg(url)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-fn reveal_path(path: &std::path::Path) -> Result<(), String> {
+fn reveal_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let (program, args) = (
         "open",
@@ -593,11 +655,7 @@ fn paste_ids(app: &AppHandle, ids: &[i64], separator: Separator) -> Result<Paste
                 &mut clipboard,
                 &mut MainThreadKeystrokes(app.clone()),
                 || hidden.set(hide_windows(app)),
-                |step| {
-                    if let paste::Step::Text(text) = step {
-                        state.flags.expect_own_write(text);
-                    }
-                },
+                |written| mark_own_write(&state.flags, written),
                 paste::can_synthesize(),
             )
         })
@@ -636,7 +694,8 @@ fn paste_ids(app: &AppHandle, ids: &[i64], separator: Separator) -> Result<Paste
 
 /// Put the joined entries on the clipboard only: no hiding, no keystrokes.
 /// The UI calls it whenever the ticked set changes, so Cmd/Ctrl+V works anywhere.
-#[tauri::command]
+/// Async: decoding an image's PNG must not hold up the main thread.
+#[tauri::command(async)]
 pub fn copy_entries(
     state: State<'_, AppState>,
     ids: Vec<i64>,
@@ -648,13 +707,7 @@ pub fn copy_entries(
         return Ok(());
     };
     let mut clipboard = ArboardClipboard::new().map_err(|err| err.to_string())?;
-    match last {
-        paste::Step::Text(text) => copy_text(text, &mut clipboard, &state.flags),
-        paste::Step::Image(path) => {
-            state.flags.clear_own_write();
-            clipboard.set_image(path).map_err(|e| e.to_string())
-        }
-    }
+    copy_step(last, &mut clipboard, &state.flags)
 }
 
 #[tauri::command]
@@ -1063,7 +1116,7 @@ mod tests {
             self.text = Some(s.to_string());
             Ok(())
         }
-        fn set_image(&mut self, _: &std::path::Path) -> Result<(), PasteError> {
+        fn set_image(&mut self, _: &crate::watcher::ImageData) -> Result<(), PasteError> {
             Ok(())
         }
     }
@@ -1078,10 +1131,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_text_writes_and_marks_it_as_our_own() {
+    fn copy_step_writes_and_marks_it_as_our_own() {
         let flags = Arc::new(WatcherFlags::default());
         let mut clipboard = FakeClipboard::default();
-        copy_text("a\nb", &mut clipboard, &flags).unwrap();
+        copy_step(&paste::Step::Text("a\nb".into()), &mut clipboard, &flags).unwrap();
         assert_eq!(clipboard.text.as_deref(), Some("a\nb"));
 
         let mut watcher = Watcher::new(flags);
@@ -1093,13 +1146,13 @@ mod tests {
     }
 
     #[test]
-    fn copy_text_failure_drops_the_marker() {
+    fn copy_step_failure_drops_the_marker() {
         let flags = Arc::new(WatcherFlags::default());
         let mut clipboard = FakeClipboard {
             broken: true,
             ..Default::default()
         };
-        assert!(copy_text("x", &mut clipboard, &flags).is_err());
+        assert!(copy_step(&paste::Step::Text("x".into()), &mut clipboard, &flags).is_err());
 
         // The user copying the same text later is still recorded.
         let mut watcher = Watcher::new(flags);
@@ -1147,7 +1200,7 @@ mod tests {
     fn record_copy_as_secret_keeps_the_text_out_of_the_database() {
         let mut store = Store::open_in_memory().unwrap();
         let secrets = InMemorySecretStore::default();
-        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
+        record_copy(&mut store, &secrets, copied("hunter2", true), None, 10).unwrap();
 
         let entry = &history(&store)[0];
         assert!(entry.is_secret);
@@ -1158,7 +1211,14 @@ mod tests {
     #[test]
     fn record_copy_as_secret_drops_the_row_when_the_keychain_refuses() {
         let mut store = Store::open_in_memory().unwrap();
-        assert!(record_copy(&mut store, &BrokenSecretStore, copied("hunter2", true), 10).is_err());
+        assert!(record_copy(
+            &mut store,
+            &BrokenSecretStore,
+            copied("hunter2", true),
+            None,
+            10
+        )
+        .is_err());
         assert!(history(&store).is_empty());
     }
 
@@ -1168,7 +1228,14 @@ mod tests {
         let secrets = InMemorySecretStore::default();
         store.set_cap(3);
         for i in 0..5 {
-            record_copy(&mut store, &secrets, copied(&format!("item {i}"), false), 4).unwrap();
+            record_copy(
+                &mut store,
+                &secrets,
+                copied(&format!("item {i}"), false),
+                None,
+                4,
+            )
+            .unwrap();
         }
         let list = history(&store);
         assert_eq!(list.len(), 3);
@@ -1219,6 +1286,63 @@ mod tests {
     }
 
     #[test]
+    fn only_web_and_mail_links_open_as_one_argument() {
+        assert_eq!(
+            openable_url(" https://x.com/?a=1&calc "),
+            Ok("https://x.com/?a=1&calc")
+        );
+        assert!(openable_url("mailto:a@b.c").is_ok());
+        assert!(openable_url("HTTP://EXAMPLE.COM").is_ok());
+        assert!(openable_url("/Applications/Calculator.app").is_err());
+        assert!(openable_url("file:///tmp/run.command").is_err());
+        assert!(openable_url("javascript:alert(1)").is_err());
+        assert!(openable_url("https://x.com/\" & calc").is_err());
+        assert!(openable_url("https://x.com/a\nb").is_err());
+    }
+
+    #[test]
+    fn images_cannot_be_made_secret() {
+        let mut store = Store::open_in_memory().unwrap();
+        let secrets = InMemorySecretStore::default();
+        let id = store
+            .record_image("hash", Path::new("/tmp/x.png"), 1, 1, None)
+            .unwrap()
+            .id;
+        assert!(make_secret(&mut store, &secrets, id).is_err());
+        assert!(!store.get(id).unwrap().is_secret);
+        assert_eq!(secrets.values_len(), 0);
+    }
+
+    #[test]
+    fn image_copy_is_saved_before_the_store_and_recorded_encrypted() {
+        let dir = std::env::temp_dir().join(format!("khapun-cmd-media-{}", rand::random::<u64>()));
+        let (mut store, secrets, _) = setup("text");
+        store.set_media_dir(&dir);
+        apply_encryption(&mut store, &secrets, true).unwrap();
+        let rgba = vec![9, 8, 7, 255];
+        let new = NewClip {
+            kind: EntryKind::Image,
+            text: String::new(),
+            image: Some(crate::watcher::ImageData {
+                hash: crate::media::image_hash(&rgba),
+                rgba,
+                width: 1,
+                height: 1,
+            }),
+            source_app: Some("Preview".into()),
+            as_secret: false,
+        };
+        let saved = save_image(&dir, &new).unwrap();
+        record_copy(&mut store, &secrets, new, saved, 10).unwrap();
+        let entry = history(&store)[0].clone();
+        assert_eq!(entry.kind, EntryKind::Image);
+        assert_eq!(entry.label.as_deref(), Some("Image 1×1"));
+        let path = store.image_path(entry.id).unwrap();
+        assert_eq!(crate::media::read_png(&path).unwrap().rgba, [9, 8, 7, 255]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn entry_text_returns_plain_content() {
         let (store, secrets, id) = setup("plain");
         assert_eq!(entry_text(&store, &secrets, id).unwrap(), "plain");
@@ -1252,8 +1376,8 @@ mod tests {
             "history-locked"
         );
         // New copies are refused rather than written under another key.
-        assert!(record_copy(&mut store, &secrets, copied("new", false), 10).is_err());
-        assert!(record_copy(&mut store, &secrets, copied("new", true), 10).is_err());
+        assert!(record_copy(&mut store, &secrets, copied("new", false), None, 10).is_err());
+        assert!(record_copy(&mut store, &secrets, copied("new", true), None, 10).is_err());
         // Retrying the keychain step does not create a key either.
         assert!(keychain_step(&mut store, &secrets, true).is_err());
         assert_eq!(secrets.get("history-key"), Err(SecretError::NotFound));
@@ -1291,7 +1415,7 @@ mod tests {
         assert_ne!(secrets.get("history-key").unwrap(), old_key);
         // Only the new history key is left in the keychain.
         assert_eq!(secrets.values_len(), 1);
-        record_copy(&mut store, &secrets, copied("fresh", false), 10).unwrap();
+        record_copy(&mut store, &secrets, copied("fresh", false), None, 10).unwrap();
         assert_eq!(history(&store)[0].content, "fresh");
     }
 
@@ -1330,9 +1454,9 @@ mod tests {
     fn evicted_secrets_leave_the_keychain() {
         let mut store = Store::open_in_memory().unwrap();
         let secrets = InMemorySecretStore::default();
-        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
+        record_copy(&mut store, &secrets, copied("hunter2", true), None, 10).unwrap();
         assert_eq!(secrets.values_len(), 1);
-        record_copy(&mut store, &secrets, copied("next", false), 1).unwrap();
+        record_copy(&mut store, &secrets, copied("next", false), None, 1).unwrap();
         assert_eq!(history(&store).len(), 1);
         assert_eq!(secrets.values_len(), 0);
     }
@@ -1375,8 +1499,8 @@ mod tests {
     fn secret_copies_never_reach_the_database() {
         let (mut store, path) = store_logging_writes();
         let secrets = InMemorySecretStore::default();
-        record_copy(&mut store, &secrets, copied("hunter2", true), 10).unwrap();
-        record_copy(&mut store, &secrets, copied("plain copy", false), 10).unwrap();
+        record_copy(&mut store, &secrets, copied("hunter2", true), None, 10).unwrap();
+        record_copy(&mut store, &secrets, copied("plain copy", false), None, 10).unwrap();
         let entry = history(&store)[1].clone();
         assert!(entry.is_secret);
         assert_eq!(entry_text(&store, &secrets, entry.id).unwrap(), "hunter2");
