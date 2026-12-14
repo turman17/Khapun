@@ -1,0 +1,150 @@
+// In-memory stand-in for the Rust core, used only by `bun run dev` in a plain
+// browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
+// makes paste report "copiedOnly". Not shared between the two pages.
+import type { Entry, Separator } from "./ipc";
+import type { Api } from "./list";
+
+const SAMPLES = [
+  "git status",
+  "https://github.com/turman17/khapun",
+  "SELECT id, content\n  FROM entries\n WHERE is_favorite = 1\n ORDER BY position;",
+  "Thanks, I'll take a look tomorrow morning.",
+  "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.",
+  "cargo clippy --all-targets -- -D warnings",
+  "Хапун хапає все, що ви копіюєте",
+  "   indented\twith\ttabs   ",
+  "{\"id\": 42, \"ok\": true}",
+];
+
+const JOINERS: Record<Separator, string> = { newline: "\n", blankLine: "\n\n", space: " ", none: "" };
+
+export function mockApi(): Api {
+  const params = new URLSearchParams(location.search);
+  const count = Number(params.get("n")) || 45;
+  const now = Date.now();
+  const secrets = new Map<number, string>();
+  const listeners = new Set<() => void>();
+
+  // Newest first: entry 1 has the highest id.
+  let entries: Entry[] = Array.from({ length: count }, (_, i) => {
+    const id = count - i;
+    const at = new Date(now - i * 60_000).toISOString();
+    return {
+      id,
+      content: `${i + 1}: ${SAMPLES[i % SAMPLES.length] ?? ""}`,
+      createdAt: at,
+      lastUsedAt: at,
+      isFavorite: false,
+      label: null,
+      position: null,
+      isSecret: false,
+    };
+  });
+  let nextPosition = 0;
+  const favorite = (index: number, label: string | null): void => {
+    const e = entries[index];
+    if (!e) return;
+    e.isFavorite = true;
+    e.label = label;
+    e.position = nextPosition++;
+  };
+  favorite(1, "Repo");
+  favorite(2, "Favorites query");
+  favorite(5, null);
+  favorite(8, "Bank PIN");
+  const pin = entries[8];
+  if (pin) {
+    secrets.set(pin.id, "1234");
+    pin.content = "";
+    pin.isSecret = true;
+  }
+
+  const find = (id: number): Entry => {
+    const e = entries.find((x) => x.id === id);
+    if (!e) throw new Error(`no entry ${id}`);
+    return e;
+  };
+  const favorites = (): Entry[] =>
+    entries.filter((e) => e.isFavorite).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const changed = (): void => listeners.forEach((h) => h());
+  const copy = <T>(v: T): Promise<T> => Promise.resolve(structuredClone(v));
+
+  return {
+    listEntries({ filter, favoritesOnly }) {
+      const q = filter.trim().toLowerCase();
+      const base = favoritesOnly ? favorites() : entries;
+      return copy(base.filter((e) => q === "" || (!e.isSecret && e.content.toLowerCase().includes(q))));
+    },
+    toggleFavorite(id) {
+      const e = find(id);
+      e.isFavorite = !e.isFavorite;
+      e.position = e.isFavorite ? nextPosition++ : null;
+      changed();
+      return copy(e);
+    },
+    setLabel(id, label) {
+      const e = find(id);
+      e.label = label;
+      changed();
+      return copy(e);
+    },
+    moveEntry(id, direction) {
+      const list = favorites();
+      const i = list.findIndex((e) => e.id === id);
+      const other = list[direction === "up" ? i - 1 : i + 1];
+      const self = list[i];
+      if (self && other) [self.position, other.position] = [other.position, self.position];
+      changed();
+      return copy(favorites());
+    },
+    deleteEntry(id) {
+      entries = entries.filter((e) => e.id !== id);
+      secrets.delete(id);
+      changed();
+      return Promise.resolve();
+    },
+    setSecret(id, secret) {
+      const e = find(id);
+      if (secret && !e.isSecret) {
+        secrets.set(id, e.content);
+        e.content = "";
+      } else if (!secret && e.isSecret) {
+        e.content = secrets.get(id) ?? "";
+        secrets.delete(id);
+      }
+      e.isSecret = secret;
+      changed();
+      return copy(e);
+    },
+    revealSecret(id) {
+      return Promise.resolve(secrets.get(id) ?? "");
+    },
+    pasteEntries(ids, separator) {
+      const text = ids.map((id) => secrets.get(id) ?? find(id).content).join(JOINERS[separator]);
+      console.info("[mock] paste", ids, JSON.stringify(text));
+      return Promise.resolve(params.get("paste") === "copied" ? "copiedOnly" : "pasted");
+    },
+    onHistoryChanged(handler) {
+      listeners.add(handler);
+      return Promise.resolve(() => listeners.delete(handler));
+    },
+    openAccessibilitySettings() {
+      console.info("[mock] open accessibility settings");
+      return Promise.resolve();
+    },
+    hideWindow() {
+      console.info("[mock] hide window");
+      return Promise.resolve();
+    },
+    onFocusChanged(handler) {
+      const focus = (): void => handler(true);
+      const blur = (): void => handler(false);
+      window.addEventListener("focus", focus);
+      window.addEventListener("blur", blur);
+      return Promise.resolve(() => {
+        window.removeEventListener("focus", focus);
+        window.removeEventListener("blur", blur);
+      });
+    },
+  };
+}
