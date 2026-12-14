@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
 ### Added
 
 - History window: every text copy recorded and numbered (newest = 1), capped at 500 entries, deduplicated by content, surviving restart.
