@@ -2,18 +2,22 @@
 //! Each one locks the store, does one thing, and tells every window to
 //! re-query when the list changed. Errors become user-explainable strings here.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ipc::{Entry, ListQuery, MoveDirection, PasteOutcome, Separator, HISTORY_CHANGED};
+use crate::paste::{self, ArboardClipboard, EnigoKeystrokes, Keystrokes, PasteError};
+use crate::secrets::{secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
-use crate::tray;
 use crate::watcher::WatcherFlags;
+use crate::{tray, FAVORITES_WINDOW, HISTORY_WINDOW};
 
 /// Managed app state shared by commands, the tray and the watcher thread.
 pub struct AppState {
     pub store: Mutex<Store>,
+    pub secrets: Box<dyn SecretStore + Send + Sync>,
     pub flags: Arc<WatcherFlags>,
 }
 
@@ -32,6 +36,94 @@ pub fn notify_changed(app: &AppHandle) {
 
 fn to_ipc(err: StoreError) -> String {
     err.to_string()
+}
+
+fn secret_to_ipc(err: SecretError) -> String {
+    err.to_string()
+}
+
+/// The text an entry stands for: its content, or the keychain value for secrets.
+fn entry_text(store: &Store, secrets: &dyn SecretStore, id: i64) -> Result<String, String> {
+    let entry = store.get(id).map_err(to_ipc)?;
+    if !entry.is_secret {
+        return Ok(entry.content);
+    }
+    let key = store
+        .keychain_ref(id)
+        .map_err(to_ipc)?
+        .unwrap_or_else(|| secret_key(id));
+    secrets.get(&key).map_err(secret_to_ipc)
+}
+
+/// Move the content into the keychain, then blank it in the database.
+fn make_secret(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<Entry, String> {
+    let entry = store.get(id).map_err(to_ipc)?;
+    if entry.is_secret {
+        return Ok(entry);
+    }
+    let key = secret_key(id);
+    secrets.put(&key, &entry.content).map_err(secret_to_ipc)?;
+    store.set_secret_ref(id, Some(key.clone())).map_err(|err| {
+        let _ = secrets.delete(&key);
+        to_ipc(err)
+    })
+}
+
+/// Restore the content from the keychain into the database, then drop the keychain item.
+fn make_plain(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<Entry, String> {
+    let entry = store.get(id).map_err(to_ipc)?;
+    if !entry.is_secret {
+        return Ok(entry);
+    }
+    let key = store
+        .keychain_ref(id)
+        .map_err(to_ipc)?
+        .unwrap_or_else(|| secret_key(id));
+    let content = secrets.get(&key).map_err(secret_to_ipc)?;
+    store.set_secret_ref(id, None).map_err(to_ipc)?;
+    let entry = store.set_content(id, &content).map_err(to_ipc)?;
+    match secrets.delete(&key) {
+        Ok(()) | Err(SecretError::NotFound) => Ok(entry),
+        Err(err) => Err(secret_to_ipc(err)),
+    }
+}
+
+/// Delete the row and, for a secret, its keychain item.
+fn delete_with_secret(store: &mut Store, secrets: &dyn SecretStore, id: i64) -> Result<(), String> {
+    let key = store.keychain_ref(id).map_err(to_ipc)?;
+    store.delete(id).map_err(to_ipc)?;
+    match key.map(|k| secrets.delete(&k)) {
+        None | Some(Ok(())) | Some(Err(SecretError::NotFound)) => Ok(()),
+        Some(Err(err)) => Err(secret_to_ipc(err)),
+    }
+}
+
+/// Sends the paste shortcut from the main thread: macOS keyboard-layout
+/// lookups used by enigo must not run on a worker thread.
+struct MainThreadKeystrokes(AppHandle);
+
+impl Keystrokes for MainThreadKeystrokes {
+    fn paste_shortcut(&mut self) -> Result<(), PasteError> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .run_on_main_thread(move || {
+                let _ = tx.send(EnigoKeystrokes.paste_shortcut());
+            })
+            .map_err(|_| PasteError::Keystrokes)?;
+        rx.recv().map_err(|_| PasteError::Keystrokes)?
+    }
+}
+
+fn hide_windows(app: &AppHandle) {
+    for label in [HISTORY_WINDOW, FAVORITES_WINDOW] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.hide();
+        }
+    }
+    // Hiding a window alone leaves macOS focus on some other app (often
+    // Finder); hiding the app hands it back to the one we were opened over.
+    #[cfg(target_os = "macos")]
+    let _ = app.hide();
 }
 
 fn favorites_query() -> ListQuery {
@@ -91,7 +183,7 @@ pub fn move_entry(
 
 #[tauri::command]
 pub fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    state.store()?.delete(id).map_err(to_ipc)?;
+    delete_with_secret(&mut *state.store()?, state.secrets.as_ref(), id)?;
     notify_changed(&app);
     Ok(())
 }
@@ -101,29 +193,132 @@ pub fn set_paused(app: AppHandle, paused: bool) {
     tray::set_paused(&app, paused);
 }
 
-// TODO(A6 part 2): wire to secrets.rs once A5 lands.
 #[tauri::command]
-pub fn set_secret(id: i64, secret: bool) -> Result<Entry, String> {
-    let _ = (id, secret);
-    Err("set_secret is not wired yet".into())
+pub fn set_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    secret: bool,
+) -> Result<Entry, String> {
+    let entry = {
+        let mut store = state.store()?;
+        if secret {
+            make_secret(&mut store, state.secrets.as_ref(), id)?
+        } else {
+            make_plain(&mut store, state.secrets.as_ref(), id)?
+        }
+    };
+    notify_changed(&app);
+    Ok(entry)
 }
 
-// TODO(A6 part 2): wire to secrets.rs once A5 lands.
 #[tauri::command]
-pub fn reveal_secret(id: i64) -> Result<String, String> {
-    let _ = id;
-    Err("reveal_secret is not wired yet".into())
+pub fn reveal_secret(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    entry_text(&*state.store()?, state.secrets.as_ref(), id)
 }
 
-// TODO(A6 part 2): wire to paste.rs once A4 lands.
-#[tauri::command]
-pub fn paste_entries(ids: Vec<i64>, separator: Separator) -> Result<PasteOutcome, String> {
-    let _ = (ids, separator);
-    Err("paste_entries is not wired yet".into())
+/// Put the joined entries on the clipboard and, when allowed, hide Khapun and
+/// press Cmd/Ctrl+V into the app underneath. Runs off the main thread so the
+/// windows actually hide (and focus returns) before the shortcut is sent.
+#[tauri::command(async)]
+pub fn paste_entries(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    separator: Separator,
+) -> Result<PasteOutcome, String> {
+    let texts = {
+        let store = state.store()?;
+        ids.iter()
+            .map(|&id| entry_text(&store, state.secrets.as_ref(), id))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let text = paste::join(&texts, separator);
+
+    // Our own clipboard write must not come back as a new history entry.
+    state.flags.suppress_next.store(true, Ordering::SeqCst);
+    let outcome = ArboardClipboard::new()
+        .and_then(|mut clipboard| {
+            paste::paste(
+                &text,
+                &mut clipboard,
+                &mut MainThreadKeystrokes(app.clone()),
+                || hide_windows(&app),
+            )
+        })
+        .map_err(|err| {
+            // Nothing reached the clipboard, so there is nothing to suppress.
+            if matches!(err, PasteError::Clipboard) {
+                state.flags.suppress_next.store(false, Ordering::SeqCst);
+            }
+            err.to_string()
+        })?;
+
+    if outcome == PasteOutcome::Pasted {
+        {
+            let mut store = state.store()?;
+            for &id in &ids {
+                store.touch(id).map_err(to_ipc)?;
+            }
+        }
+        notify_changed(&app);
+    }
+    Ok(outcome)
 }
 
-// TODO(A6 part 2): wire to paste.rs once A4 lands.
 #[tauri::command]
-pub fn open_accessibility_settings() -> Result<(), String> {
-    Err("open_accessibility_settings is not wired yet".into())
+pub fn open_accessibility_settings() {
+    paste::open_accessibility_settings();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::InMemorySecretStore;
+
+    fn setup(content: &str) -> (Store, InMemorySecretStore, i64) {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = store.record(content).unwrap().id;
+        (store, InMemorySecretStore::default(), id)
+    }
+
+    #[test]
+    fn make_secret_moves_content_to_keychain_and_back() {
+        let (mut store, secrets, id) = setup("hunter2");
+
+        let entry = make_secret(&mut store, &secrets, id).unwrap();
+        assert!(entry.is_secret);
+        assert_eq!(entry.content, "");
+        assert_eq!(secrets.get(&secret_key(id)).unwrap(), "hunter2");
+        assert_eq!(entry_text(&store, &secrets, id).unwrap(), "hunter2");
+
+        let entry = make_plain(&mut store, &secrets, id).unwrap();
+        assert!(!entry.is_secret);
+        assert_eq!(entry.content, "hunter2");
+        assert_eq!(secrets.get(&secret_key(id)), Err(SecretError::NotFound));
+    }
+
+    #[test]
+    fn make_secret_twice_keeps_the_keychain_value() {
+        let (mut store, secrets, id) = setup("hunter2");
+        make_secret(&mut store, &secrets, id).unwrap();
+        make_secret(&mut store, &secrets, id).unwrap();
+        assert_eq!(secrets.get(&secret_key(id)).unwrap(), "hunter2");
+    }
+
+    #[test]
+    fn deleting_a_secret_entry_removes_its_keychain_item() {
+        let (mut store, secrets, id) = setup("hunter2");
+        make_secret(&mut store, &secrets, id).unwrap();
+
+        delete_with_secret(&mut store, &secrets, id).unwrap();
+        assert!(store.get(id).is_err());
+        assert_eq!(secrets.get(&secret_key(id)), Err(SecretError::NotFound));
+    }
+
+    #[test]
+    fn entry_text_returns_plain_content() {
+        let (store, secrets, id) = setup("plain");
+        assert_eq!(entry_text(&store, &secrets, id).unwrap(), "plain");
+    }
 }
