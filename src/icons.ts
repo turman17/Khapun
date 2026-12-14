@@ -11,6 +11,8 @@ const PATHS = {
   enter: '<path d="M12.5 3.5v5h-9M6 6L3.5 8.5 6 11"/>',
   check: '<path d="M3 8.5l3 3 7-7"/>',
   separator: '<path d="M3 5.5h10M3 10.5h6"/>',
+  search: '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3.5 3.5"/>',
+  clipboard: '<rect x="3" y="2.5" width="10" height="12" rx="1.5"/><path d="M6 2.5h4v2H6zM5.5 8h5M5.5 10.5h3.5"/>',
 } as const;
 
 export type IconName = keyof typeof PATHS;

@@ -17,7 +17,8 @@ let labelValue: { entry: Entry; el: HTMLElement } | null = null;
 const view = mountList({
   api,
   root,
-  emptyText: "No favorites yet. Star an entry in History.",
+  placeholder: "Search favorites",
+  empty: { icon: "star", title: "No favorites yet", hint: "Star an entry in History to keep it here." },
   heading: "Favorites",
   onBack: () => void api.showHistory().catch((e: unknown) => reportError("Could not open History", e)),
   // Search runs here, not in Rust, so labels match too and secret content never does.
@@ -89,7 +90,7 @@ function editLabel(entry: Entry): void {
   const labelEl = labelValue.el;
   editing = true;
   const input = document.createElement("input");
-  input.className = "label-input";
+  input.className = "text label-input";
   input.value = entry.label ?? "";
   input.placeholder = "Label";
   labelEl.replaceWith(input);
@@ -138,7 +139,7 @@ function revealButton(id: number, textEl: HTMLElement): HTMLButtonElement {
   };
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "tool";
+  button.className = "button small tool";
   button.title = "Hold to reveal";
   button.setAttribute("aria-label", "Hold to reveal");
   button.innerHTML = `${svg("eye")}<span>Hold to reveal</span>`;

@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { svg } from "./icons";
+import { svg, type IconName } from "./icons";
 import * as ipc from "./ipc";
 import { isHistoryLocked, resetHistory } from "./ipc-ext";
 import { lockedPanel } from "./locked";
@@ -200,10 +200,19 @@ export interface InfoRow {
   value: string | Node;
 }
 
+export interface EmptyState {
+  icon: IconName;
+  title: string;
+  hint: string;
+}
+
 export interface ListConfig {
   api: Api;
   root: HTMLElement;
-  emptyText: string;
+  /** Filter box placeholder. */
+  placeholder: string;
+  /** Shown when there is nothing to list (a search with no matches has its own). */
+  empty: EmptyState;
   load(filter: string): Promise<Entry[]>;
   /** One list heading per day, or this single heading (Favorites keep a manual order). */
   heading?: string;
@@ -237,6 +246,7 @@ const SEPARATOR_LABELS: Record<Separator, string> = {
 const UNDO_MS = 5000;
 const COPY_DEBOUNCE_MS = 150;
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+const NO_MATCHES: EmptyState = { icon: "search", title: "No matches", hint: "Try a different search." };
 
 const realClock: Clock = {
   now: () => Date.now(),
@@ -259,17 +269,19 @@ function button(className: string, html: string): HTMLButtonElement {
 
 export function mountList(cfg: ListConfig): ListView {
   const { api, root } = cfg;
+  // Translucent over the window's vibrancy on macOS; solid elsewhere.
+  document.documentElement.classList.toggle("vibrant", IS_MAC);
 
   // Top bar: back, filter, pending-number chip, type filter placeholder.
   const header = el("header", "topbar");
   header.dataset.tauriDragRegion = "";
-  const back = button("back", svg("back"));
+  const back = button("icon-button back", svg("back"));
   back.title = "Back to History";
   back.setAttribute("aria-label", "Back to History");
   back.hidden = !cfg.onBack;
   const search = el("input", "filter");
   search.type = "search";
-  search.placeholder = "Type to filter entries...";
+  search.placeholder = cfg.placeholder;
   search.spellcheck = false;
   search.autocomplete = "off";
   const chip = el("span", "chip");
@@ -277,7 +289,7 @@ export function mountList(cfg: ListConfig): ListView {
   const types = button("types", `${svg("list")}<span>All Types</span>${svg("chevronDown")}`);
   types.disabled = true;
   types.title = "Only text is captured for now";
-  header.append(back, search, chip, types);
+  header.append(back, el("span", "search-icon", svg("search")), search, chip, types);
 
   // Body: list | detail.
   const body = el("div", "panes");
@@ -285,7 +297,7 @@ export function mountList(cfg: ListConfig): ListView {
   const list = el("ul", "list");
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-multiselectable", "true");
-  const empty = el("p", "empty");
+  const empty = el("div", "empty");
   listPane.append(list, empty);
 
   const detail = el("section", "detail");
@@ -295,22 +307,20 @@ export function mountList(cfg: ListConfig): ListView {
   detail.append(previewHead, previewText, info);
   body.append(listPane, detail);
 
-  // Footer: live clipboard status with the separator | Paste N, Actions.
+  // Footer: separator and live clipboard status | Paste N, Actions.
   const footer = el("footer", "footer");
   const status = el("div", "status");
   const statusText = el("span", "status-text");
   status.setAttribute("aria-live", "polite");
   const separatorButton = button("separator-indicator", "");
   separatorButton.title = "Separator between pasted entries (click to change)";
-  const pill = el("div", "pill");
-  const pasteButton = button("pill-button primary", "");
+  const pasteButton = button("button primary", "");
   const kbd = IS_MAC ? "<kbd>⌘</kbd><kbd>K</kbd>" : "<kbd>Ctrl</kbd><kbd>K</kbd>";
-  const actionsButton = button("pill-button", `<span>Actions</span>${kbd}`);
+  const actionsButton = button("button", `<span>Actions</span>${kbd}`);
   actionsButton.setAttribute("aria-haspopup", "menu");
-  pill.append(pasteButton, el("span", "pill-divider"), actionsButton);
   const menu = createMenu(() => actionsButton.setAttribute("aria-expanded", "false"));
   status.append(separatorButton, statusText);
-  footer.append(status, el("span", "spacer"), pill, menu.element);
+  footer.append(status, el("span", "spacer"), pasteButton, actionsButton, menu.element);
 
   root.replaceChildren(header, body, footer);
 
@@ -341,7 +351,7 @@ export function mountList(cfg: ListConfig): ListView {
       row.setAttribute("aria-selected", String(order !== null));
       const tick = row.querySelector<HTMLElement>(".tick");
       if (tick) {
-        tick.textContent = order === null ? String(selection.displayNumber(id) ?? "") : circled(order);
+        tick.textContent = String(order ?? selection.displayNumber(id) ?? "");
         tick.classList.toggle("on", order !== null);
         tick.setAttribute("aria-checked", String(order !== null));
       }
@@ -451,7 +461,7 @@ export function mountList(cfg: ListConfig): ListView {
     const content = el("span", entry.isSecret ? "row-content masked" : "row-content");
     content.textContent = entry.isSecret ? MASK : preview(entry.content);
     text.append(content);
-    // Shows the entry number; hover turns it into an empty circle, ticked into ①②③.
+    // Shows the entry number; hover turns it into an empty circle, ticked into a filled one with the paste order.
     const tick = el("span", "tick");
     tick.textContent = String(index + 1);
     tick.setAttribute("role", "checkbox");
@@ -478,7 +488,12 @@ export function mountList(cfg: ListConfig): ListView {
       items.push(head, ...group.entries.map((e) => rowElement(e, index++)));
     }
     list.replaceChildren(...items);
-    empty.textContent = loaded.length === 0 ? (search.value.trim() ? "No matches" : cfg.emptyText) : "";
+    const state = search.value.trim() ? NO_MATCHES : cfg.empty;
+    empty.replaceChildren();
+    if (loaded.length === 0) {
+      empty.innerHTML = svg(state.icon);
+      empty.append(Object.assign(el("p", "empty-title"), { textContent: state.title }), Object.assign(el("p", "empty-hint"), { textContent: state.hint }));
+    }
     empty.hidden = loaded.length > 0;
     selection.setVisible(loaded.map((e) => e.id));
   }
