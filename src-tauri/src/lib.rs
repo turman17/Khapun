@@ -2,6 +2,7 @@
 //! The WebView UI (`src/`) is a thin list view; everything stateful lives here.
 
 pub mod commands;
+pub mod frontmost;
 pub mod ipc;
 pub mod paste;
 pub mod secrets;
@@ -76,12 +77,14 @@ fn open_store(app: &AppHandle) -> Result<Store, Box<dyn std::error::Error>> {
 /// Record each new clipboard text, trim History to the cap, and notify windows.
 fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
     let app = app.clone();
-    watcher::spawn(flags, move |text| {
+    watcher::spawn(flags, move |text, source_app| {
         let state = app.state::<AppState>();
         let Ok(mut store) = state.store.lock() else {
             return;
         };
-        let recorded = store.record(&text).and_then(|_| store.evict(HISTORY_CAP));
+        let recorded = store
+            .record_with_source_app(&text, source_app.as_deref())
+            .and_then(|_| store.evict(HISTORY_CAP));
         drop(store);
         if recorded.is_ok() {
             commands::notify_changed(&app);

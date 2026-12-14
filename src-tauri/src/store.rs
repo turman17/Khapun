@@ -17,14 +17,14 @@ use crate::ipc::{Entry, ListQuery, MoveDirection};
 /// Default number of entries shown in (and kept by) History.
 pub const HISTORY_CAP: usize = 500;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// RFC 3339 in UTC with fixed-width nanoseconds, so text order equals time order.
 const TIMESTAMP: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z");
 
 const COLUMNS: &str =
-    "id, content, created_at, last_used_at, is_favorite, label, position, is_secret";
+    "id, content, created_at, last_used_at, is_favorite, label, position, is_secret, source_app";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -66,6 +66,11 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Initialize a store from an existing SQLite connection.
+    pub fn from_connection(conn: Connection) -> Result<Self> {
+        Self::init(conn)
+    }
+
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -79,7 +84,8 @@ impl Store {
                  label TEXT NULL,
                  position INTEGER NULL,
                  is_secret INTEGER NOT NULL DEFAULT 0,
-                 keychain_ref TEXT NULL
+                 keychain_ref TEXT NULL,
+                 source_app TEXT NULL
              );
              CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
         )?;
@@ -93,6 +99,12 @@ impl Store {
                 )?;
             }
             Some(v) if v > SCHEMA_VERSION => return Err(StoreError::UnsupportedSchema(v)),
+            Some(1) => {
+                conn.execute_batch(
+                    "ALTER TABLE entries ADD COLUMN source_app TEXT NULL;
+                     UPDATE schema_version SET version = 2;",
+                )?;
+            }
             Some(_) => {}
         }
 
@@ -104,6 +116,16 @@ impl Store {
 
     /// Insert `content`, or bump the existing identical entry to the top.
     pub fn record(&mut self, content: &str) -> Result<Entry> {
+        self.record_with_source_app(content, None)
+    }
+
+    /// Insert `content`, or bump the existing identical entry to the top,
+    /// recording the application that owned the foreground window at capture.
+    pub fn record_with_source_app(
+        &mut self,
+        content: &str,
+        source_app: Option<&str>,
+    ) -> Result<Entry> {
         let hash = content_hash(content);
         let now = self.next_stamp()?;
         let existing: Option<i64> = self
@@ -117,16 +139,16 @@ impl Store {
         let id = match existing {
             Some(id) => {
                 self.conn.execute(
-                    "UPDATE entries SET last_used_at = ?1 WHERE id = ?2",
-                    params![now, id],
+                    "UPDATE entries SET last_used_at = ?1, source_app = ?2 WHERE id = ?3",
+                    params![now, source_app, id],
                 )?;
                 id
             }
             None => {
                 self.conn.execute(
-                    "INSERT INTO entries (content, content_hash, created_at, last_used_at)
-                     VALUES (?1, ?2, ?3, ?3)",
-                    params![content, hash, now],
+                    "INSERT INTO entries (content, content_hash, created_at, last_used_at, source_app)
+                     VALUES (?1, ?2, ?3, ?3, ?4)",
+                    params![content, hash, now, source_app],
                 )?;
                 self.conn.last_insert_rowid()
             }
@@ -396,6 +418,6 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         label: row.get(5)?,
         position: row.get(6)?,
         is_secret: row.get(7)?,
-        source_app: None,
+        source_app: row.get(8)?,
     })
 }

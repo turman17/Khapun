@@ -26,3 +26,14 @@ enigo = "0.6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
