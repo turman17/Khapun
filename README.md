@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/design/logo.png" width="96" height="96" alt="Khapun icon">
+  <img src="docs/design/khapun-logo.png" width="96" height="96" alt="Khapun icon">
 
   # Khapun
 
