@@ -129,6 +129,8 @@ function recorder(key: HotkeyKey, hint: string, optional: boolean): HTMLElement 
     recording = !recording;
     showError(row.error, null);
     render();
+    // WebKit does not focus buttons on click, so keydown would never reach the field.
+    if (recording) field.focus();
   });
   field.addEventListener("blur", () => {
     recording = false;
