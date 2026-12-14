@@ -13,6 +13,16 @@
 //!   copy_entries(ids: Vec<i64>, separator: Separator)
 //!   set_paused(paused: bool)
 //!   open_accessibility_settings()
+//!   get_settings() -> Settings
+//!   set_settings(settings: Settings) -> Settings   (validated, persisted, applied)
+//!   permission_status() -> Vec<PermissionStatus>
+//!   open_permission(kind: PermissionKind)
+//!   complete_onboarding()
+//!   clear_history()                                (favorites kept)
+//!   security_stats() -> SecurityStats
+//!   set_encryption(enabled: bool) -> SecurityStats
+//!   paste_last()                                   (pastes entry 1, no window)
+//!   open_window(label: WindowLabel)
 //! Events (Rust -> UI):
 //!   `history-changed` (no payload): the list changed, the UI re-queries.
 
@@ -72,6 +82,105 @@ pub enum MoveDirection {
 pub struct ListQuery {
     pub filter: String,
     pub favorites_only: bool,
+}
+
+/// User preferences, persisted as `settings.json` in the app data dir.
+/// Container-level `serde(default)`: any field missing from an older file
+/// takes its value from `Settings::default()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub onboarded: bool,
+    /// Tauri accelerator string, e.g. "CmdOrCtrl+Shift+V".
+    pub hotkey_history: String,
+    pub hotkey_favorites: String,
+    pub hotkey_paste_last: Option<String>,
+    pub launch_at_login: bool,
+    pub history_cap: u32,
+    /// `None` keeps history forever.
+    pub retention_days: Option<u32>,
+    pub default_separator: Separator,
+    pub encrypt_history: bool,
+    pub honour_concealed: bool,
+    pub ignored_apps: Vec<String>,
+    /// Record copies from ignored apps as Secret instead of dropping them.
+    pub ignored_as_secret: bool,
+}
+
+/// Password managers whose copies are ignored by default.
+pub const DEFAULT_IGNORED_APPS: [&str; 10] = [
+    "1Password",
+    "Bitwarden",
+    "KeePassXC",
+    "Dashlane",
+    "LastPass",
+    "NordPass",
+    "Proton Pass",
+    "Enpass",
+    "Keychain Access",
+    "Passwords",
+];
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            onboarded: false,
+            hotkey_history: "CmdOrCtrl+Shift+V".into(),
+            hotkey_favorites: "CmdOrCtrl+Shift+F".into(),
+            hotkey_paste_last: None,
+            launch_at_login: false,
+            history_cap: 500,
+            retention_days: None,
+            default_separator: Separator::Newline,
+            encrypt_history: true,
+            honour_concealed: true,
+            ignored_apps: DEFAULT_IGNORED_APPS.map(String::from).to_vec(),
+            ignored_as_secret: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionKind {
+    Accessibility,
+    Keychain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionState {
+    Granted,
+    NotGranted,
+    /// The platform has nothing to grant (Windows, Linux).
+    NotNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionStatus {
+    pub kind: PermissionKind,
+    pub state: PermissionState,
+    /// One user-facing line, e.g. the copy-only fallback note.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityStats {
+    /// Copies dropped because of concealed flags or the ignore list.
+    pub blocked_copies: u64,
+    pub encrypted: bool,
+}
+
+/// Windows that `open_window` can bring up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowLabel {
+    History,
+    Favorites,
+    Settings,
+    Welcome,
 }
 
 #[cfg(test)]
@@ -139,6 +248,73 @@ mod tests {
                 filter: "a".into(),
                 favorites_only: true
             }
+        );
+    }
+
+    #[test]
+    fn settings_default_round_trips_through_json() {
+        let settings = Settings::default();
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["hotkeyHistory"], json!("CmdOrCtrl+Shift+V"));
+        assert_eq!(value["hotkeyPasteLast"], json!(null));
+        assert_eq!(value["defaultSeparator"], json!("newline"));
+        assert_eq!(value["ignoredApps"].as_array().unwrap().len(), 10);
+        let back: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn settings_missing_fields_take_defaults() {
+        let partial: Settings =
+            serde_json::from_value(json!({ "onboarded": true, "historyCap": 900 })).unwrap();
+        assert_eq!(
+            partial,
+            Settings {
+                onboarded: true,
+                history_cap: 900,
+                ..Settings::default()
+            }
+        );
+        let empty: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, Settings::default());
+    }
+
+    #[test]
+    fn new_enums_match_ts_string_unions() {
+        let kinds: Vec<PermissionKind> =
+            serde_json::from_value(json!(["accessibility", "keychain"])).unwrap();
+        assert_eq!(
+            kinds,
+            [PermissionKind::Accessibility, PermissionKind::Keychain]
+        );
+        let states: Vec<PermissionState> =
+            serde_json::from_value(json!(["granted", "notGranted", "notNeeded"])).unwrap();
+        assert_eq!(
+            states,
+            [
+                PermissionState::Granted,
+                PermissionState::NotGranted,
+                PermissionState::NotNeeded
+            ]
+        );
+        let labels: Vec<WindowLabel> =
+            serde_json::from_value(json!(["history", "favorites", "settings", "welcome"])).unwrap();
+        assert_eq!(
+            labels,
+            [
+                WindowLabel::History,
+                WindowLabel::Favorites,
+                WindowLabel::Settings,
+                WindowLabel::Welcome
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(SecurityStats {
+                blocked_copies: 3,
+                encrypted: true
+            })
+            .unwrap(),
+            json!({ "blockedCopies": 3, "encrypted": true })
         );
     }
 }

@@ -14,6 +14,16 @@
 //   copy_entries(ids: number[], separator: Separator)
 //   set_paused(paused: boolean)
 //   open_accessibility_settings()
+//   get_settings() -> Settings
+//   set_settings(settings: Settings) -> Settings   (validated, persisted, applied)
+//   permission_status() -> PermissionStatus[]
+//   open_permission(kind: PermissionKind)
+//   complete_onboarding()
+//   clear_history()                                (favorites kept)
+//   security_stats() -> SecurityStats
+//   set_encryption(enabled: boolean) -> SecurityStats
+//   paste_last()                                   (pastes entry 1, no window)
+//   open_window(label: WindowLabel)
 // Events (Rust -> UI):
 //   history-changed (no payload): the list changed, call list_entries again.
 
@@ -48,6 +58,73 @@ export interface ListQuery {
   filter: string;
   favoritesOnly: boolean;
 }
+
+/** User preferences, persisted by Rust as `settings.json`. */
+export interface Settings {
+  onboarded: boolean;
+  /** Tauri accelerator string, e.g. "CmdOrCtrl+Shift+V". */
+  hotkeyHistory: string;
+  hotkeyFavorites: string;
+  hotkeyPasteLast: string | null;
+  launchAtLogin: boolean;
+  historyCap: number;
+  /** null keeps history forever. */
+  retentionDays: number | null;
+  defaultSeparator: Separator;
+  encryptHistory: boolean;
+  honourConcealed: boolean;
+  ignoredApps: string[];
+  /** Record copies from ignored apps as Secret instead of dropping them. */
+  ignoredAsSecret: boolean;
+}
+
+export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
+  onboarded: false,
+  hotkeyHistory: "CmdOrCtrl+Shift+V",
+  hotkeyFavorites: "CmdOrCtrl+Shift+F",
+  hotkeyPasteLast: null,
+  launchAtLogin: false,
+  historyCap: 500,
+  retentionDays: null,
+  defaultSeparator: "newline",
+  encryptHistory: true,
+  honourConcealed: true,
+  ignoredApps: [
+    "1Password",
+    "Bitwarden",
+    "KeePassXC",
+    "Dashlane",
+    "LastPass",
+    "NordPass",
+    "Proton Pass",
+    "Enpass",
+    "Keychain Access",
+    "Passwords",
+  ],
+  ignoredAsSecret: false,
+});
+
+export const PERMISSION_KINDS = ["accessibility", "keychain"] as const;
+export type PermissionKind = (typeof PERMISSION_KINDS)[number];
+
+export const PERMISSION_STATES = ["granted", "notGranted", "notNeeded"] as const;
+export type PermissionState = (typeof PERMISSION_STATES)[number];
+
+export interface PermissionStatus {
+  kind: PermissionKind;
+  state: PermissionState;
+  /** One user-facing line, e.g. the copy-only fallback note. */
+  detail: string;
+}
+
+export interface SecurityStats {
+  /** Copies dropped because of concealed flags or the ignore list. */
+  blockedCopies: number;
+  encrypted: boolean;
+}
+
+export const WINDOW_LABELS = ["history", "favorites", "settings", "welcome"] as const;
+export type WindowLabel = (typeof WINDOW_LABELS)[number];
 
 export const HISTORY_CHANGED = "history-changed";
 
@@ -95,3 +172,72 @@ export function setPaused(paused: boolean): Promise<void> {
 export function onHistoryChanged(handler: () => void): Promise<UnlistenFn> {
   return listen(HISTORY_CHANGED, () => handler());
 }
+
+export function getSettings(): Promise<Settings> {
+  return invoke("get_settings");
+}
+
+/** Rejects with a user-facing message when validation or hotkey registration fails. */
+export function setSettings(settings: Settings): Promise<Settings> {
+  return invoke("set_settings", { settings });
+}
+
+export function permissionStatus(): Promise<PermissionStatus[]> {
+  return invoke("permission_status");
+}
+
+export function openPermission(kind: PermissionKind): Promise<void> {
+  return invoke("open_permission", { kind });
+}
+
+export function completeOnboarding(): Promise<void> {
+  return invoke("complete_onboarding");
+}
+
+/** Deletes every non-favorite entry. */
+export function clearHistory(): Promise<void> {
+  return invoke("clear_history");
+}
+
+export function securityStats(): Promise<SecurityStats> {
+  return invoke("security_stats");
+}
+
+export function setEncryption(enabled: boolean): Promise<SecurityStats> {
+  return invoke("set_encryption", { enabled });
+}
+
+export function pasteLast(): Promise<void> {
+  return invoke("paste_last");
+}
+
+export function openWindow(label: WindowLabel): Promise<void> {
+  return invoke("open_window", { label });
+}
+
+/** Backend for the Welcome and Settings pages: these wrappers, or `mockSettingsApi()`. */
+export interface SettingsApi {
+  getSettings: typeof getSettings;
+  setSettings: typeof setSettings;
+  permissionStatus: typeof permissionStatus;
+  openPermission: typeof openPermission;
+  completeOnboarding: typeof completeOnboarding;
+  clearHistory: typeof clearHistory;
+  securityStats: typeof securityStats;
+  setEncryption: typeof setEncryption;
+  pasteLast: typeof pasteLast;
+  openWindow: typeof openWindow;
+}
+
+export const settingsApi: SettingsApi = {
+  getSettings,
+  setSettings,
+  permissionStatus,
+  openPermission,
+  completeOnboarding,
+  clearHistory,
+  securityStats,
+  setEncryption,
+  pasteLast,
+  openWindow,
+};

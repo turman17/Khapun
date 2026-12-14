@@ -1,7 +1,9 @@
 // In-memory stand-in for the Rust core, used only by `bun run dev` in a plain
 // browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
 // makes paste report "copiedOnly". Not shared between the two pages.
-import type { Entry, Separator } from "./ipc";
+// `mockSettingsApi()` backs the Welcome and Settings pages the same way;
+// `?ax=denied` reports Accessibility as not granted.
+import { DEFAULT_SETTINGS, type Entry, type PermissionStatus, type Separator, type Settings, type SettingsApi } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -163,6 +165,59 @@ export function mockApi(): Api {
         window.removeEventListener("focus", focus);
         window.removeEventListener("blur", blur);
       });
+    },
+  };
+}
+
+export function mockSettingsApi(): SettingsApi {
+  const params = new URLSearchParams(location.search);
+  let settings: Settings = structuredClone(DEFAULT_SETTINGS);
+  const stats = { blockedCopies: 12, encrypted: settings.encryptHistory };
+  const permissions: PermissionStatus[] = [
+    {
+      kind: "accessibility",
+      state: params.get("ax") === "denied" ? "notGranted" : "granted",
+      detail: "Needed to paste for you; without it Khapun only copies.",
+    },
+    { kind: "keychain", state: "notNeeded", detail: "The encryption key is stored on first use." },
+  ];
+  const copy = <T>(v: T): Promise<T> => Promise.resolve(structuredClone(v));
+  const log = (what: string, ...args: unknown[]): Promise<void> => {
+    console.info(`[mock] ${what}`, ...args);
+    return Promise.resolve();
+  };
+
+  return {
+    getSettings: () => copy(settings),
+    setSettings(next) {
+      if (next.historyCap < 100 || next.historyCap > 2000) {
+        return Promise.reject(new Error("History size must be between 100 and 2000"));
+      }
+      settings = structuredClone(next);
+      stats.encrypted = settings.encryptHistory;
+      return copy(settings);
+    },
+    permissionStatus: () => copy(permissions),
+    openPermission(kind) {
+      const p = permissions.find((x) => x.kind === kind);
+      if (p) p.state = "granted";
+      return log("open permission", kind);
+    },
+    completeOnboarding() {
+      settings.onboarded = true;
+      return log("complete onboarding");
+    },
+    clearHistory: () => log("clear history"),
+    securityStats: () => copy(stats),
+    setEncryption(enabled) {
+      settings.encryptHistory = enabled;
+      stats.encrypted = enabled;
+      return copy(stats);
+    },
+    pasteLast: () => log("paste last"),
+    openWindow(label) {
+      location.href = label === "history" ? "/index.html" : `/${label}.html`;
+      return Promise.resolve();
     },
   };
 }

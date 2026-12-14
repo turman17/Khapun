@@ -26,6 +26,10 @@ enigo = "0.6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 sha2 = "0.11"
+# History encryption at rest (AES-256-GCM, key in the keychain), pure Rust.
+aes-gcm = "0.11"
+rand = "0.10"
+base64 = "0.23"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -55,6 +55,28 @@
         },
         "visible": false,
         "center": true
+      },
+      {
+        "label": "welcome",
+        "title": "Welcome to Khapun",
+        "url": "welcome.html",
+        "width": 640,
+        "height": 520,
+        "resizable": false,
+        "decorations": true,
+        "visible": false,
+        "center": true
+      },
+      {
+        "label": "settings",
+        "title": "Khapun Settings",
+        "url": "settings.html",
+        "width": 720,
+        "height": 560,
+        "minWidth": 640,
+        "minHeight": 480,
+        "visible": false,
+        "center": true
       }
     ],
     "security": {

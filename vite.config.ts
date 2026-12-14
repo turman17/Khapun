@@ -19,6 +19,8 @@ export default defineConfig({
       input: {
         history: "index.html",
         favorites: "favorites.html",
+        welcome: "welcome.html",
+        settings: "settings.html",
       },
     },
   },
