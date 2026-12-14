@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Entry } from "./ipc";
-import { circled, matchesFavorite, parseSeparator, preview } from "./list";
+import { circled, copiedLabel, dayLabel, groupByDay, joinTexts, matchesFavorite, parseSeparator, preview, textStats } from "./list";
 
 const entry = (over: Partial<Entry>): Entry => ({
   id: 1,
@@ -56,4 +56,51 @@ test("favorites search matches label and non-secret content, case-insensitive", 
 test("favorites search never matches secret content even if present", () => {
   const leaked = entry({ content: "hunter2", label: "pw", isSecret: true });
   expect(matchesFavorite(leaked, "hunter")).toBe(false);
+});
+
+// Local-time dates so the day maths holds in any time zone. 14 Dec 2026 is a Monday.
+const NOW = new Date(2026, 11, 14, 15, 55, 23);
+const at = (y: number, m: number, d: number, h = 12, min = 0, s = 0): string => new Date(y, m, d, h, min, s).toISOString();
+
+test("dayLabel: today, yesterday, weekday within a week, then a date", () => {
+  expect(dayLabel(new Date(2026, 11, 14, 0, 0, 1), NOW)).toBe("Today");
+  expect(dayLabel(new Date(2026, 11, 13, 23, 59), NOW)).toBe("Yesterday");
+  expect(dayLabel(new Date(2026, 11, 12), NOW)).toBe("Saturday");
+  expect(dayLabel(new Date(2026, 11, 8), NOW)).toBe("Tuesday");
+  expect(dayLabel(new Date(2026, 11, 7), NOW)).toBe("7 Dec");
+  expect(dayLabel(new Date(2025, 11, 31), NOW)).toBe("31 Dec 2025");
+});
+
+test("copiedLabel prefixes the day and pads the time", () => {
+  expect(copiedLabel(at(2026, 11, 14, 15, 55, 23), NOW)).toBe("Today at 15:55:23");
+  expect(copiedLabel(at(2026, 11, 13, 9, 5, 7), NOW)).toBe("Yesterday at 09:05:07");
+});
+
+test("groupByDay keeps order and starts a group at each new day", () => {
+  const list = [
+    entry({ id: 5, lastUsedAt: at(2026, 11, 14, 15) }),
+    entry({ id: 4, lastUsedAt: at(2026, 11, 14, 8) }),
+    entry({ id: 3, lastUsedAt: at(2026, 11, 13, 22) }),
+    entry({ id: 2, lastUsedAt: at(2026, 11, 10) }),
+    entry({ id: 1, lastUsedAt: at(2026, 10, 2) }),
+  ];
+  const groups = groupByDay(list, NOW);
+  expect(groups.map((g) => g.title)).toEqual(["Today", "Yesterday", "Thursday", "2 Nov"]);
+  expect(groups.map((g) => g.entries.map((e) => e.id))).toEqual([[5, 4], [3], [2], [1]]);
+  expect(groupByDay([], NOW)).toEqual([]);
+});
+
+test("textStats counts code points and whitespace-separated words", () => {
+  expect(textStats("")).toEqual({ characters: 0, words: 0 });
+  expect(textStats("  hello   world\n")).toEqual({ characters: 16, words: 2 });
+  expect(textStats("Хапун хапає")).toEqual({ characters: 11, words: 2 });
+  expect(textStats("a😀b")).toEqual({ characters: 3, words: 1 });
+});
+
+test("joinTexts joins in order with the chosen separator", () => {
+  expect(joinTexts(["b", "a", "c"], "newline")).toBe("b\na\nc");
+  expect(joinTexts(["b", "a"], "blankLine")).toBe("b\n\na");
+  expect(joinTexts(["b", "a"], "space")).toBe("b a");
+  expect(joinTexts(["b", "a"], "none")).toBe("ba");
+  expect(textStats(joinTexts(["one two", "three"], "newline"))).toEqual({ characters: 13, words: 3 });
 });

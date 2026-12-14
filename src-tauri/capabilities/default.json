@@ -1,7 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Both windows: invoke app commands, listen to events, hide themselves (Esc).",
+  "description": "Both windows: invoke app commands, listen to events, hide (Esc), drag the frameless window, restore its size, and Favorites' back button showing History.",
   "windows": ["history", "favorites"],
-  "permissions": ["core:default", "core:window:allow-hide"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-size",
+    "core:window:allow-start-dragging"
+  ]
 }
