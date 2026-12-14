@@ -12,7 +12,7 @@ import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewW
 import { svg, type IconName } from "./icons";
 import * as ipc from "./ipc";
 import { lockedPanel } from "./locked";
-import { SEPARATORS, isHistoryLocked, type Entry, type Separator } from "./ipc";
+import { SEPARATORS, isHistoryLocked, type Entry, type EntryKind, type Separator } from "./ipc";
 import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
 import { showToast } from "./toast";
@@ -46,19 +46,56 @@ export function joinTexts(texts: readonly string[], separator: Separator): strin
   return texts.join(JOINERS[separator]);
 }
 
-/** Footer status for the live clipboard: what Cmd/Ctrl+V pastes right now. */
-export function clipboardStatus(ticked: number, mac: boolean): string {
+/** Footer status for the live clipboard: what Cmd/Ctrl+V pastes right now.
+ * When images are among the ticked entries, the paste happens entry by entry
+ * in order instead of a single clipboard write, so the hint changes too. */
+export function clipboardStatus(ticked: number, mac: boolean, images = 0): string {
   if (ticked === 0) return "Nothing selected";
   const what = ticked === 1 ? "1 entry" : `${ticked} entries`;
-  return `${what} on clipboard · ${mac ? "⌘V" : "Ctrl+V"} anywhere`;
+  if (images === 0) return `${what} on clipboard · ${mac ? "⌘V" : "Ctrl+V"} anywhere`;
+  const whatImages = images === 1 ? "1 image" : `${images} images`;
+  return `${what}, ${whatImages} · Enter pastes in order`;
 }
 
-/** Favorites search: label always, content only for non-secret entries. */
+/** Favorites search: label always; content only for non-secret, non-image entries
+ * (image entries have no text content, and the backend only matches their label). */
 export function matchesFavorite(entry: Entry, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (q === "") return true;
   if (entry.label?.toLowerCase().includes(q)) return true;
+  if (entry.kind === "image") return false;
   return !entry.isSecret && entry.content.toLowerCase().includes(q);
+}
+
+const KIND_ICONS: Record<EntryKind, IconName> = { text: "doc", link: "link", file: "file", image: "image" };
+const TYPE_LABELS: Record<EntryKind, string> = { text: "Text", link: "Link", file: "File", image: "Image" };
+
+/** Row/preview icon: secret and (outside Favorites) starred entries override the kind icon. */
+export function kindIcon(entry: Entry, inFavorites: boolean): IconName {
+  if (entry.isSecret) return "lock";
+  if (entry.isFavorite && !inFavorites) return "star";
+  return KIND_ICONS[entry.kind];
+}
+
+/** An image entry has no text content; this is its row/preview text. */
+export function imageLabel(entry: Entry): string {
+  if (entry.label) return entry.label;
+  return entry.width && entry.height ? `Image ${entry.width}×${entry.height}` : "Image";
+}
+
+/** The host of a link entry's URL, or null if it doesn't parse as one. */
+export function linkHost(url: string): string | null {
+  try {
+    return new URL(url.trim()).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/** One line of a multi-selection preview: images are shown as a bracketed placeholder. */
+export function multiPreviewLine(entry: Entry): string {
+  if (entry.kind === "image") return `[${imageLabel(entry)}]`;
+  return entry.isSecret ? MASK : entry.content;
 }
 
 /** Counts for the Information panel: characters are code points, words are runs of non-space. */
@@ -247,8 +284,36 @@ const SEPARATOR_LABELS: Record<Separator, string> = {
 };
 const UNDO_MS = 5000;
 const COPY_DEBOUNCE_MS = 150;
-const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+export const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const NO_MATCHES: EmptyState = { icon: "search", title: "No matches", hint: "Try a different search." };
+
+const hasTauri = (): boolean => "__TAURI_INTERNALS__" in window;
+
+/** Link or file entry: opens with the default browser / OS app. No-op outside Tauri (dev mock). */
+export function openEntry(id: number): Promise<void> {
+  return hasTauri() ? ipc.openEntry(id) : Promise.resolve(console.info("[dev] open entry", id));
+}
+
+/** File or image entry: shows it in Finder/Explorer. No-op outside Tauri (dev mock). */
+export function revealEntry(id: number): Promise<void> {
+  return hasTauri() ? ipc.revealEntry(id) : Promise.resolve(console.info("[dev] reveal entry", id));
+}
+
+/** Actions menu items for a link/file/image entry's kind, above the shared window-specific ones. */
+export function kindActions(entry: Entry): MenuItem[] {
+  const items: MenuItem[] = [];
+  if (entry.kind === "link" || entry.kind === "file") {
+    items.push({ kind: "item", label: "Open", run: () => void openEntry(entry.id).catch((e: unknown) => reportError("Could not open", e)) });
+  }
+  if (entry.kind === "file" || entry.kind === "image") {
+    items.push({
+      kind: "item",
+      label: IS_MAC ? "Reveal in Finder" : "Show in Explorer",
+      run: () => void revealEntry(entry.id).catch((e: unknown) => reportError("Could not reveal", e)),
+    });
+  }
+  return items;
+}
 
 const realClock: Clock = {
   now: () => Date.now(),
@@ -290,7 +355,7 @@ export function mountList(cfg: ListConfig): ListView {
   chip.hidden = true;
   const types = button("types", `${svg("list")}<span>All Types</span>${svg("chevronDown")}`);
   types.disabled = true;
-  types.title = "Only text is captured for now";
+  types.title = "Type filtering is coming soon";
   header.append(back, el("span", "search-icon", svg("search")), search, chip, types);
 
   // Body: list | detail.
@@ -305,8 +370,10 @@ export function mountList(cfg: ListConfig): ListView {
   const detail = el("section", "detail");
   const previewHead = el("div", "preview-head");
   const previewText = el("pre", "preview");
+  const mediaPreview = el("div", "media-preview");
+  mediaPreview.hidden = true;
   const info = el("div", "info");
-  detail.append(previewHead, previewText, info);
+  detail.append(previewHead, previewText, mediaPreview, info);
   body.append(listPane, detail);
 
   // Footer: separator and live clipboard status | Paste N, Actions.
@@ -368,7 +435,8 @@ export function mountList(cfg: ListConfig): ListView {
     const n = state.selected.length;
     pasteButton.innerHTML = `<span>${n > 0 ? `Paste ${n}` : "Paste"}</span><kbd>${svg("enter")}</kbd>`;
     pasteButton.disabled = state.visibleIds.length === 0;
-    statusText.textContent = clipboardStatus(n, IS_MAC);
+    const images = state.selected.filter((id) => byId.get(id)?.kind === "image").length;
+    statusText.textContent = clipboardStatus(n, IS_MAC, images);
     status.classList.toggle("live", n > 0);
     syncClipboard(state.selected);
     paintDetail(state);
@@ -415,9 +483,12 @@ export function mountList(cfg: ListConfig): ListView {
     const now = new Date();
     const heading = el("h2", "section-title");
     const rowsOut: InfoRow[] = [];
+    const isImage = !multi && first.kind === "image";
+    mediaPreview.hidden = !isImage;
+    previewText.hidden = isImage;
     if (multi) {
       const text = joinTexts(
-        picked.map((e) => (e.isSecret ? MASK : e.content)),
+        picked.map(multiPreviewLine),
         separator,
       );
       heading.textContent = `${picked.length} entries, pasted in this order`;
@@ -425,18 +496,33 @@ export function mountList(cfg: ListConfig): ListView {
       previewText.textContent = text;
       rowsOut.push({ label: "Entries", value: String(picked.length) });
       rowsOut.push({ label: "Separator", value: SEPARATOR_LABELS[separator] });
-      if (!picked.some((e) => e.isSecret)) {
+      if (!picked.some((e) => e.isSecret || e.kind === "image")) {
         const stats = textStats(text);
         rowsOut.push({ label: "Characters", value: String(stats.characters) });
         rowsOut.push({ label: "Words", value: String(stats.words) });
       }
     } else {
       heading.textContent = first.label ?? "Preview";
-      previewHead.replaceChildren(heading, ...(cfg.previewTools?.(first, previewText) ?? []));
-      previewText.textContent = first.isSecret ? MASK : first.content;
+      const tools = cfg.previewTools?.(first, previewText) ?? [];
+      if (first.kind === "link") {
+        const open = button("button small", "Open");
+        open.addEventListener("click", () => void openEntry(first.id).catch((e: unknown) => reportError("Could not open", e)));
+        tools.push(open);
+      }
+      previewHead.replaceChildren(heading, ...tools);
+      if (isImage) {
+        mediaPreview.replaceChildren();
+        const img = el("img", "media-image");
+        img.src = first.mediaUrl ?? "";
+        img.alt = first.label ?? "";
+        mediaPreview.append(img);
+        if (first.width && first.height) mediaPreview.append(el("p", "media-caption", `${first.width}×${first.height} px`));
+      } else {
+        previewText.textContent = first.isSecret ? MASK : first.content;
+      }
       if (first.sourceApp) rowsOut.push({ label: "Source", value: first.sourceApp });
-      rowsOut.push({ label: "Type", value: first.isSecret ? "Secret text" : "Text" });
-      if (!first.isSecret) {
+      rowsOut.push({ label: "Type", value: first.isSecret ? "Secret text" : TYPE_LABELS[first.kind] });
+      if (first.kind === "text" && !first.isSecret) {
         const stats = textStats(first.content);
         rowsOut.push({ label: "Characters", value: String(stats.characters) });
         rowsOut.push({ label: "Words", value: String(stats.words) });
@@ -455,14 +541,26 @@ export function mountList(cfg: ListConfig): ListView {
     const row = el("li", "row");
     row.dataset.id = String(entry.id);
     row.setAttribute("role", "option");
-    const icon = entry.isSecret ? "lock" : entry.isFavorite && !cfg.heading ? "star" : "doc";
-    const glyph = el("span", `glyph glyph-${icon}`, svg(icon));
+    const icon = kindIcon(entry, Boolean(cfg.heading));
+    let glyph: HTMLElement;
+    if (entry.kind === "image" && entry.mediaUrl) {
+      const thumb = el("img", "glyph thumb");
+      thumb.src = entry.mediaUrl;
+      thumb.alt = "";
+      glyph = thumb;
+    } else {
+      glyph = el("span", `glyph glyph-${icon}`, svg(icon));
+    }
     const text = el("span", "row-text");
     const label = cfg.rowLabel?.(entry);
     if (label) text.append(Object.assign(el("span", "row-label"), { textContent: label }));
     const content = el("span", entry.isSecret ? "row-content masked" : "row-content");
-    content.textContent = entry.isSecret ? MASK : preview(entry.content);
+    content.textContent = entry.isSecret ? MASK : entry.kind === "image" ? imageLabel(entry) : preview(entry.content);
     text.append(content);
+    if (entry.kind === "link") {
+      const host = linkHost(entry.content);
+      if (host) text.append(Object.assign(el("span", "row-host"), { textContent: host }));
+    }
     // Shows the entry number; hover turns it into an empty circle, ticked into a filled one with the paste order.
     const tick = el("span", "tick");
     tick.textContent = String(index + 1);

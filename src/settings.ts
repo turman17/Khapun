@@ -293,7 +293,64 @@ function clearHistoryRow(): HTMLElement {
   return row.row;
 }
 
+/** "18 MB", or "840 KB" under 1 MB. */
+function formatMediaSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function mediaRow(): { row: HTMLElement; refresh(): void } {
+  const start = el("button", "button danger", "Clear images…");
+  start.type = "button";
+  const confirm = el("div", "confirm");
+  const cancel = el("button", "button small", "Cancel");
+  const go = el("button", "button small danger-fill", "Clear");
+  cancel.type = "button";
+  go.type = "button";
+  confirm.append(el("span", "confirm-text", "Delete every image entry and its file?"), cancel, go);
+  confirm.hidden = true;
+  const row = fieldRow("Media", "Images: …", start);
+  row.row.append(confirm);
+  start.disabled = true;
+
+  const reset = (): void => {
+    start.disabled = false;
+    confirm.hidden = true;
+  };
+  const refresh = (): void => {
+    api
+      .mediaStats()
+      .then((stats) => {
+        row.hint.textContent = `Images: ${stats.images} (${formatMediaSize(stats.bytes)})`;
+        start.disabled = stats.images === 0;
+      })
+      .catch((e: unknown) => showError(row.error, errorText(e)));
+  };
+  start.addEventListener("click", () => {
+    start.disabled = true;
+    confirm.hidden = false;
+    showError(row.error, null);
+    cancel.focus();
+  });
+  cancel.addEventListener("click", reset);
+  go.addEventListener("click", () => {
+    go.disabled = true;
+    api
+      .clearImages()
+      .then(() => {
+        reset();
+        refresh();
+        showToast("Images cleared");
+      })
+      .catch((e: unknown) => showError(row.error, errorText(e)))
+      .finally(() => (go.disabled = false));
+  });
+  return { row: row.row, refresh };
+}
+
 function generalPage(): HTMLElement {
+  const media = mediaRow();
+  onShow.set("general", media.refresh);
   return section(
     "General",
     toggleRow("Launch at login", "Start Khapun when you log in.", "launchAtLogin"),
@@ -313,6 +370,7 @@ function generalPage(): HTMLElement {
       (sep) => ({ defaultSeparator: sep }),
     ),
     clearHistoryRow(),
+    media.row,
   );
 }
 

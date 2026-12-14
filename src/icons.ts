@@ -13,6 +13,9 @@ const PATHS = {
   separator: '<path d="M3 5.5h10M3 10.5h6"/>',
   search: '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3.5 3.5"/>',
   clipboard: '<rect x="3" y="2.5" width="10" height="12" rx="1.5"/><path d="M6 2.5h4v2H6zM5.5 8h5M5.5 10.5h3.5"/>',
+  link: '<path d="M6.5 9.5l3-3"/><path d="M7 4.5l1-1a2.5 2.5 0 013.5 3.5l-1 1"/><path d="M9 11.5l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/>',
+  file: '<path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/>',
+  image: '<rect x="2.5" y="3" width="11" height="10" rx="1"/><circle cx="6" cy="6.5" r="1.3"/><path d="M3.5 11.5l3-3 2.5 2.5 2-2 2 2"/>',
 } as const;
 
 export type IconName = keyof typeof PATHS;
