@@ -223,6 +223,7 @@ export function mockSettingsApi(): SettingsApi {
   };
 
   return {
+    ...mockExtApi(),
     getSettings: () => copy((settings = latest())),
     setSettings(next) {
       if (next.historyCap < 100 || next.historyCap > 2000) {
