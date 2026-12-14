@@ -15,24 +15,21 @@ pub mod store;
 pub mod tray;
 pub mod watcher;
 
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use commands::AppState;
-use store::{Store, HISTORY_CAP};
+use ipc::{Settings, WindowLabel};
+use store::Store;
 use watcher::WatcherFlags;
 
 pub const HISTORY_WINDOW: &str = "history";
 pub const FAVORITES_WINDOW: &str = "favorites";
-
-/// "CmdOrCtrl": Command on macOS, Control elsewhere.
-#[cfg(target_os = "macos")]
-const PRIMARY: Modifiers = Modifiers::SUPER;
-#[cfg(not(target_os = "macos"))]
-const PRIMARY: Modifiers = Modifiers::CONTROL;
+pub const SETTINGS_WINDOW: &str = "settings";
+pub const WELCOME_WINDOW: &str = "welcome";
 
 pub(crate) fn show_window(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
@@ -42,7 +39,7 @@ pub(crate) fn show_window(app: &AppHandle, label: &str) {
 }
 
 /// Hide the window when it is the active one, otherwise bring it up.
-fn toggle_window(app: &AppHandle, label: &str) {
+pub(crate) fn toggle_window(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
         return;
     };
@@ -55,27 +52,21 @@ fn toggle_window(app: &AppHandle, label: &str) {
     }
 }
 
-fn register_shortcuts(app: &AppHandle) -> Result<(), tauri_plugin_global_shortcut::Error> {
-    let shortcuts = app.global_shortcut();
-    let history = Shortcut::new(Some(PRIMARY | Modifiers::SHIFT), Code::KeyV);
-    let favorites = Shortcut::new(Some(PRIMARY | Modifiers::SHIFT), Code::KeyF);
-    shortcuts.on_shortcut(history, |app, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            toggle_window(app, HISTORY_WINDOW);
+/// Register the hotkeys from settings. If the OS refuses them (another app
+/// took one), fall back to the defaults so History can still be opened, and
+/// leave the settings file alone so the user sees and fixes it in Settings.
+fn register_hotkeys(app: &AppHandle, settings: &Settings) {
+    if let Err(err) = hotkeys::apply(app, settings) {
+        eprintln!("khapun: hotkeys from settings not registered: {err}");
+        if let Err(err) = hotkeys::apply(app, &Settings::default()) {
+            eprintln!("khapun: default hotkeys not registered: {err}");
         }
-    })?;
-    shortcuts.on_shortcut(favorites, |app, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            toggle_window(app, FAVORITES_WINDOW);
-        }
-    })?;
-    Ok(())
+    }
 }
 
-/// Open the history database under the app data dir, creating the dir.
-fn open_store(app: &AppHandle) -> Result<Store, Box<dyn std::error::Error>> {
-    let dir = app.path().app_data_dir()?;
-    std::fs::create_dir_all(&dir)?;
+/// Open the history database in `dir`, creating the dir.
+fn open_store(dir: &Path) -> Result<Store, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
     Ok(Store::open(dir.join("khapun.db"))?)
 }
 
@@ -87,9 +78,10 @@ fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
         let Ok(mut store) = state.store.lock() else {
             return;
         };
+        let cap = state.settings().history_cap as usize;
         let recorded = store
             .record_with_source_app(&text, source_app.as_deref())
-            .and_then(|_| store.evict(HISTORY_CAP));
+            .and_then(|_| store.evict(cap));
         drop(store);
         if recorded.is_ok() {
             commands::notify_changed(&app);
@@ -117,6 +109,16 @@ pub fn run() {
             commands::paste_entries,
             commands::copy_entries,
             commands::open_accessibility_settings,
+            commands::get_settings,
+            commands::set_settings,
+            commands::permission_status,
+            commands::open_permission,
+            commands::complete_onboarding,
+            commands::clear_history,
+            commands::security_stats,
+            commands::set_encryption,
+            commands::paste_last,
+            commands::open_window,
         ])
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu.
@@ -124,15 +126,22 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let handle = app.handle();
+            let data_dir = handle.path().app_data_dir()?;
+            let settings = settings::load(&data_dir);
             let flags = Arc::new(WatcherFlags::default());
             app.manage(AppState {
-                store: Mutex::new(open_store(handle)?),
+                store: Mutex::new(open_store(&data_dir)?),
                 secrets: Box::new(secrets::KeyringStore),
                 flags: flags.clone(),
+                settings: RwLock::new(settings.clone()),
+                data_dir,
             });
-            register_shortcuts(handle)?;
+            register_hotkeys(handle, &settings);
             tray::build(handle)?;
             start_watcher(handle, flags);
+            if !settings.onboarded {
+                commands::open(handle, WindowLabel::Welcome);
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {

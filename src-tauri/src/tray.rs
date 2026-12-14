@@ -1,5 +1,5 @@
-//! Tray icon and menu: Open History, Open Favorites, Pause capture,
-//! Launch at login, Quit.
+//! Tray icon and menu: Open History, Open Favorites, Settings…, Welcome tour,
+//! Pause capture, Launch at login, Quit.
 
 use std::sync::atomic::Ordering;
 
@@ -11,13 +11,24 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::commands::AppState;
+use crate::commands::{self, AppState};
+use crate::ipc::WindowLabel;
 use crate::{show_window, FAVORITES_WINDOW, HISTORY_WINDOW};
 
 const TRAY_ID: &str = "main";
 
 /// The "Pause capture" item, kept so `set_paused` from the UI can update it.
 struct PauseItem(CheckMenuItem<Wry>);
+
+/// The "Launch at login" item, kept so Settings can update it.
+struct LaunchItem(CheckMenuItem<Wry>);
+
+/// Reflect the launch-at-login state changed from Settings.
+pub fn set_launch_at_login(app: &AppHandle, enabled: bool) {
+    if let Some(item) = app.try_state::<LaunchItem>() {
+        let _ = item.0.set_checked(enabled);
+    }
+}
 
 /// The normal tray icon and its dimmed "paused" variant.
 struct TrayIcons {
@@ -60,6 +71,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open_history = MenuItem::with_id(app, "open-history", "Open History", true, None::<&str>)?;
     let open_favorites =
         MenuItem::with_id(app, "open-favorites", "Open Favorites", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "open-settings", "Settings…", true, None::<&str>)?;
+    let welcome = MenuItem::with_id(app, "open-welcome", "Welcome tour", true, None::<&str>)?;
     let pause = CheckMenuItem::with_id(
         app,
         "pause-capture",
@@ -84,6 +97,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             &open_history,
             &open_favorites,
             &PredefinedMenuItem::separator(app)?,
+            &settings,
+            &welcome,
+            &PredefinedMenuItem::separator(app)?,
             &pause,
             &launch_at_login,
             &PredefinedMenuItem::separator(app)?,
@@ -91,6 +107,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
     app.manage(PauseItem(pause.clone()));
+    app.manage(LaunchItem(launch_at_login.clone()));
 
     let icon = app
         .default_window_icon()
@@ -110,6 +127,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open-history" => show_window(app, HISTORY_WINDOW),
             "open-favorites" => show_window(app, FAVORITES_WINDOW),
+            "open-settings" => commands::open(app, WindowLabel::Settings),
+            "open-welcome" => commands::open(app, WindowLabel::Welcome),
             // The check item has already toggled itself; follow its state.
             "pause-capture" => set_paused(app, pause.is_checked().unwrap_or(false)),
             "launch-at-login" => {
@@ -125,6 +144,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                 if result.is_err() || actual != want {
                     let _ = launch_at_login.set_checked(actual);
                 }
+                commands::launch_at_login_changed(app, actual);
             }
             "quit" => app.exit(0),
             _ => {}
