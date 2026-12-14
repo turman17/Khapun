@@ -27,14 +27,43 @@ fn contents(store: &Store, query: &ListQuery) -> Vec<String> {
 #[test]
 fn record_twice_bumps_without_duplicate() {
     let mut store = Store::open_in_memory().unwrap();
-    let first = store.record("a").unwrap();
+    let first = store.record_with_source_app("a", Some("TextEdit")).unwrap();
     store.record("b").unwrap();
-    let again = store.record("a").unwrap();
+    let again = store.record_with_source_app("a", Some("Safari")).unwrap();
 
     assert_eq!(again.id, first.id);
     assert_eq!(again.created_at, first.created_at);
     assert!(again.last_used_at > first.last_used_at);
+    assert_eq!(again.source_app.as_deref(), Some("Safari"));
     assert_eq!(contents(&store, &history("")), ["a", "b"]);
+}
+
+#[test]
+fn migrates_version_one_database_to_source_app_column() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+         INSERT INTO schema_version (version) VALUES (1);
+         CREATE TABLE entries (
+             id INTEGER PRIMARY KEY,
+             content TEXT NOT NULL,
+             content_hash TEXT NOT NULL UNIQUE,
+             created_at TEXT NOT NULL,
+             last_used_at TEXT NOT NULL,
+             is_favorite INTEGER NOT NULL DEFAULT 0,
+             label TEXT NULL,
+             position INTEGER NULL,
+             is_secret INTEGER NOT NULL DEFAULT 0,
+             keychain_ref TEXT NULL
+         );",
+    )
+    .unwrap();
+
+    let mut store = Store::from_connection(conn).unwrap();
+    let entry = store
+        .record_with_source_app("migrated", Some("TextEdit"))
+        .unwrap();
+    assert_eq!(entry.source_app.as_deref(), Some("TextEdit"));
 }
 
 #[test]

@@ -107,7 +107,10 @@ impl Watcher {
 
 /// Poll the system clipboard every [`POLL_INTERVAL`] on a background thread,
 /// calling `on_new` for each new text copy.
-pub fn spawn(flags: Arc<WatcherFlags>, on_new: impl Fn(String) + Send + 'static) -> JoinHandle<()> {
+pub fn spawn(
+    flags: Arc<WatcherFlags>,
+    on_new: impl Fn(String, Option<String>) + Send + 'static,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("khapun-watcher".into())
         .spawn(move || {
@@ -127,7 +130,7 @@ pub fn spawn(flags: Arc<WatcherFlags>, on_new: impl Fn(String) + Send + 'static)
                 }
                 if let Some(src) = source.as_mut() {
                     if let Some(text) = watcher.poll_once(src, &mut last_hash) {
-                        on_new(text);
+                        on_new(text, crate::frontmost::frontmost_app_name());
                     }
                 }
                 thread::sleep(POLL_INTERVAL);
