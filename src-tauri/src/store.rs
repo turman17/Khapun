@@ -7,10 +7,11 @@
 //! is written to the file.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
-use time::{format_description::FormatItem, macros::format_description, OffsetDateTime};
+use time::{format_description::FormatItem, macros::format_description, OffsetDateTime, UtcOffset};
 
 use crate::crypto::{Cipher, CryptoError};
 use crate::ipc::{Entry, EntryKind, ListQuery, MoveDirection};
@@ -47,6 +48,71 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// The local UTC offset, read once at launch: `time` refuses to read it once
+/// other threads run (see [`init_local_offset`]).
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+/// Remember the local UTC offset for automatic labels. Call before any other
+/// thread starts; without it labels use UTC.
+pub fn init_local_offset() {
+    if let Ok(offset) = UtcOffset::current_local_offset() {
+        let _ = LOCAL_OFFSET.set(offset);
+    }
+}
+
+/// Whether an image copied while `source_app` was in front comes from the
+/// system screenshot tool. On macOS the hotkey screenshot leaves no app of
+/// its own in front, so no app at all counts as the screenshot tool there.
+pub fn is_screenshot_source(source_app: Option<&str>) -> bool {
+    let Some(app) = source_app else {
+        return cfg!(target_os = "macos");
+    };
+    let app: String = app
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    [
+        "screencapture",
+        "screenshot",
+        "snippingtool",
+        "screenclip",
+        "spectacle",
+        "flameshot",
+    ]
+    .iter()
+    .any(|tool| app.contains(tool))
+}
+
+/// The label an image gets when nobody set one.
+fn auto_image_label(source_app: Option<&str>, width: u32, height: u32) -> Result<String> {
+    if !is_screenshot_source(source_app) {
+        return Ok(format!("Image {width}×{height}"));
+    }
+    let offset = LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC);
+    let stamp = OffsetDateTime::now_utc()
+        .to_offset(offset)
+        .format(&format_description!("[year]-[month]-[day] [hour]:[minute]"))
+        .map_err(|_| StoreError::Timestamp)?;
+    Ok(format!("Screenshot {stamp}"))
+}
+
+/// Whether `label` is one [`auto_image_label`] makes, so a re-copy may
+/// replace it; anything else was set by the user and stays.
+fn is_auto_image_label(label: &str) -> bool {
+    if let Some(size) = label.strip_prefix("Image ") {
+        return size
+            .split_once('×')
+            .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok());
+    }
+    label.strip_prefix("Screenshot ").is_some_and(|stamp| {
+        stamp.len() == 16
+            && stamp
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | ':'))
+    })
+}
 
 /// Lowercase hex SHA-256 of `content`, used to detect re-copied text.
 pub fn content_hash(content: &str) -> String {
@@ -199,17 +265,11 @@ impl Store {
         self.ensure_unlocked()?;
         let now = self.next_stamp()?;
         let row_hash = format!("image:{hash}");
-        let label = if source_app.is_some_and(|app| {
-            app.eq_ignore_ascii_case("screencaptureui") || app.eq_ignore_ascii_case("screenshot")
-        }) {
-            let stamp = OffsetDateTime::now_utc()
-                .format(&format_description!("[year]-[month]-[day] [hour]:[minute]"))
-                .map_err(|_| StoreError::Timestamp)?;
-            format!("Screenshot {stamp}")
-        } else {
-            format!("Image {width}×{height}")
-        };
+        let auto_label = auto_image_label(source_app, width, height)?;
         let enc = i64::from(self.cipher.is_some());
+        // Image rows have no text; '' is stored like any content (encrypted
+        // when the history is) so every row with `enc = 1` decrypts.
+        let content = self.encrypt_field("");
         let existing: Option<i64> = self
             .conn
             .query_row(
@@ -226,7 +286,11 @@ impl Store {
                 })
                 .optional()?
                 .flatten();
-            self.conn.execute("UPDATE entries SET content = '', label = ?1, last_used_at = ?2, source_app = ?3, enc = ?4, kind = 'image', media_path = ?5, width = ?6, height = ?7 WHERE id = ?8", params![self.encrypt_field(&label), now, source_app, enc, path.to_string_lossy(), width, height, id])?;
+            let label = match self.get(id)?.label {
+                Some(label) if !is_auto_image_label(&label) => label,
+                _ => auto_label,
+            };
+            self.conn.execute("UPDATE entries SET content = ?1, label = ?2, last_used_at = ?3, source_app = ?4, enc = ?5, kind = 'image', media_path = ?6, width = ?7, height = ?8 WHERE id = ?9", params![content, self.encrypt_field(&label), now, source_app, enc, path.to_string_lossy(), width, height, id])?;
             if let (Some(old), Some(dir)) = (old_path, self.media_dir.as_deref()) {
                 let old = PathBuf::from(old);
                 if old != path && old.starts_with(dir) {
@@ -235,7 +299,7 @@ impl Store {
             }
             id
         } else {
-            self.conn.execute("INSERT INTO entries (content, content_hash, created_at, last_used_at, label, source_app, enc, kind, media_path, width, height) VALUES ('', ?1, ?2, ?2, ?3, ?4, ?5, 'image', ?6, ?7, ?8)", params![row_hash, now, self.encrypt_field(&label), source_app, enc, path.to_string_lossy(), width, height])?;
+            self.conn.execute("INSERT INTO entries (content, content_hash, created_at, last_used_at, label, source_app, enc, kind, media_path, width, height) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'image', ?7, ?8, ?9)", params![content, row_hash, now, self.encrypt_field(&auto_label), source_app, enc, path.to_string_lossy(), width, height])?;
             self.conn.last_insert_rowid()
         };
         self.get(id)
@@ -277,14 +341,15 @@ impl Store {
         let opens = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT content, label, is_secret FROM entries WHERE enc = 1")?;
+                .prepare("SELECT content, label, is_secret, kind FROM entries WHERE enc = 1")?;
             let mut rows = stmt.query([])?;
             let mut opens = true;
             while let Some(row) = rows.next()? {
                 let content: String = row.get(0)?;
                 let label: Option<String> = row.get(1)?;
                 let is_secret: bool = row.get(2)?;
-                if (!is_secret && cipher.decrypt(&content).is_err())
+                let kind: String = row.get(3)?;
+                if (!is_secret && decrypt_content(&cipher, &kind, &content).is_err())
                     || label.is_some_and(|label| cipher.decrypt(&label).is_err())
                 {
                     opens = false;
@@ -294,12 +359,33 @@ impl Store {
             opens
         };
         if opens {
+            self.repair_image_rows(&cipher)?;
             self.cipher = Some(cipher);
             self.locked = false;
         } else {
             self.lock();
         }
         Ok(opens)
+    }
+
+    /// Image rows from before the fix were written with `enc = 1` and a
+    /// plain '' content; store that '' encrypted like every other row.
+    fn repair_image_rows(&self, cipher: &Cipher) -> Result<()> {
+        let ids = self
+            .conn
+            .prepare(
+                "SELECT id FROM entries
+                 WHERE kind = 'image' AND enc = 1 AND is_secret = 0 AND content = ''",
+            )?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            self.conn.execute(
+                "UPDATE entries SET content = ?1 WHERE id = ?2",
+                params![cipher.encrypt(""), id],
+            )?;
+        }
+        Ok(())
     }
 
     /// Delete every row, favorites included, and continue unlocked and
@@ -744,7 +830,8 @@ impl Store {
     pub fn set_encryption(&mut self, on: bool, cipher: Cipher) -> Result<()> {
         self.ensure_unlocked()?;
         let tx = self.conn.transaction()?;
-        let mut stmt = tx.prepare("SELECT id, content, label, is_secret, enc FROM entries")?;
+        let mut stmt =
+            tx.prepare("SELECT id, content, label, is_secret, enc, kind FROM entries")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -752,6 +839,7 @@ impl Store {
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, bool>(3)?,
                 row.get::<_, bool>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?;
         let mut values = Vec::new();
@@ -759,14 +847,14 @@ impl Store {
             values.push(row?);
         }
         drop(stmt);
-        for (id, content, label, is_secret, encrypted) in values {
+        for (id, content, label, is_secret, encrypted, kind) in values {
             if encrypted == on {
                 continue;
             }
             let content = if is_secret {
                 String::new()
             } else if encrypted {
-                cipher.decrypt(&content)?
+                decrypt_content(&cipher, &kind, &content)?
             } else {
                 content
             };
@@ -803,7 +891,7 @@ impl Store {
         if raw.enc {
             let cipher = self.cipher.as_ref().ok_or(CryptoError::InvalidCiphertext)?;
             if !entry.is_secret {
-                entry.content = cipher.decrypt(&entry.content)?;
+                entry.content = decrypt_content(cipher, kind_db(entry.kind), &entry.content)?;
             }
             entry.label = entry
                 .label
@@ -840,6 +928,15 @@ fn kind_db(kind: EntryKind) -> &'static str {
         EntryKind::File => "file",
         EntryKind::Image => "image",
     }
+}
+
+/// Decrypt a row's content. An image row's content is always '' and rows
+/// written before the fix kept it plain under `enc = 1`; read those as ''.
+fn decrypt_content(cipher: &Cipher, kind: &str, content: &str) -> Result<String> {
+    if kind == "image" && content.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(cipher.decrypt(content)?)
 }
 
 fn parse_stamp(s: &str) -> Result<OffsetDateTime> {

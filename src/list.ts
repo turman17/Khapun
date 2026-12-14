@@ -302,7 +302,8 @@ export function revealEntry(id: number): Promise<void> {
 /** Actions menu items for a link/file/image entry's kind, above the shared window-specific ones. */
 export function kindActions(entry: Entry): MenuItem[] {
   const items: MenuItem[] = [];
-  if (entry.kind === "link" || entry.kind === "file") {
+  // Files only get Reveal: opening one could run it.
+  if (entry.kind === "link") {
     items.push({ kind: "item", label: "Open", run: () => void openEntry(entry.id).catch((e: unknown) => reportError("Could not open", e)) });
   }
   if (entry.kind === "file" || entry.kind === "image") {

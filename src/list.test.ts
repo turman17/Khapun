@@ -112,13 +112,13 @@ test("multiPreviewLine shows images as a bracketed placeholder between text line
   expect(multiPreviewLine(entry({ kind: "image", label: "Image 1280×720" }))).toBe("[Image 1280×720]");
 });
 
-test("kindActions: Open for links and files, Reveal for files and images only", () => {
+test("kindActions: Open for links only, Reveal for files and images only", () => {
   expect(kindActions(entry({ kind: "text" })).map((i) => ("label" in i ? i.label : i.kind))).toEqual([]);
   const linkLabels = kindActions(entry({ kind: "link" })).map((i) => ("label" in i ? i.label : i.kind));
   expect(linkLabels).toEqual(["Open"]);
   const fileLabels = kindActions(entry({ kind: "file" })).map((i) => ("label" in i ? i.label : i.kind));
-  expect(fileLabels.length).toBe(2);
-  expect(fileLabels[0]).toBe("Open");
+  expect(fileLabels.length).toBe(1);
+  expect(fileLabels).not.toContain("Open");
   const imageLabels = kindActions(entry({ kind: "image" })).map((i) => ("label" in i ? i.label : i.kind));
   expect(imageLabels.length).toBe(1);
 });

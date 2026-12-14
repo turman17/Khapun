@@ -26,7 +26,7 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 png = "0.18"
 enigo = "0.6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
 sha2 = "0.11"
 # History encryption at rest (AES-256-GCM, key in the keychain), pure Rust.
 aes-gcm = "0.11"

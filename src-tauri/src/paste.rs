@@ -3,6 +3,7 @@ use std::{path::PathBuf, thread, time::Duration};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
 use crate::ipc::{Entry, EntryKind, PasteOutcome, Separator};
+use crate::watcher::ImageData;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PasteError {
@@ -24,7 +25,7 @@ pub fn join(texts: &[String], sep: Separator) -> String {
 
 pub trait Clipboard {
     fn set_text(&mut self, s: &str) -> Result<(), PasteError>;
-    fn set_image(&mut self, path: &std::path::Path) -> Result<(), PasteError>;
+    fn set_image(&mut self, image: &ImageData) -> Result<(), PasteError>;
 }
 
 pub struct ArboardClipboard(arboard::Clipboard);
@@ -41,20 +42,12 @@ impl Clipboard for ArboardClipboard {
     fn set_text(&mut self, s: &str) -> Result<(), PasteError> {
         self.0.set_text(s).map_err(|_| PasteError::Clipboard)
     }
-    fn set_image(&mut self, path: &std::path::Path) -> Result<(), PasteError> {
-        let decoder = png::Decoder::new(std::io::BufReader::new(
-            std::fs::File::open(path).map_err(|_| PasteError::Clipboard)?,
-        ));
-        let mut reader = decoder.read_info().map_err(|_| PasteError::Clipboard)?;
-        let mut data = vec![0; reader.output_buffer_size().ok_or(PasteError::Clipboard)?];
-        let info = reader
-            .next_frame(&mut data)
-            .map_err(|_| PasteError::Clipboard)?;
+    fn set_image(&mut self, image: &ImageData) -> Result<(), PasteError> {
         self.0
             .set_image(arboard::ImageData {
-                width: info.width as usize,
-                height: info.height as usize,
-                bytes: std::borrow::Cow::Owned(data[..info.buffer_size()].to_vec()),
+                width: image.width as usize,
+                height: image.height as usize,
+                bytes: std::borrow::Cow::Borrowed(&image.rgba),
             })
             .map_err(|_| PasteError::Clipboard)
     }
@@ -89,40 +82,65 @@ pub fn plan(entries: &[Entry], separator: Separator) -> Vec<Step> {
     steps
 }
 
+/// What a step is about to put on the clipboard, so the watcher can skip it.
+pub enum Written<'a> {
+    Text(&'a str),
+    Image,
+}
+
+/// Write one step to the clipboard, announcing it through `own_write` first.
+pub fn write_step(
+    step: &Step,
+    clipboard: &mut dyn Clipboard,
+    own_write: &mut dyn FnMut(Written<'_>),
+) -> Result<(), PasteError> {
+    match step {
+        Step::Text(text) => {
+            own_write(Written::Text(text));
+            clipboard.set_text(text)
+        }
+        Step::Image(path) => {
+            let image = crate::media::read_png(path).map_err(|_| PasteError::Clipboard)?;
+            own_write(Written::Image);
+            clipboard.set_image(&image)
+        }
+    }
+}
+
+/// Paste the steps in order: clipboard write, shortcut, 150 ms gap. When the
+/// shortcut fails, the last step is left on the clipboard (the user pastes
+/// it by hand) and the outcome is `CopiedOnly`.
 pub fn execute_steps(
     steps: &[Step],
     clipboard: &mut dyn Clipboard,
     keys: &mut dyn Keystrokes,
     mut before_keys: impl FnMut(),
-    mut own_write: impl FnMut(&Step),
+    mut own_write: impl FnMut(Written<'_>),
     can_paste: bool,
 ) -> Result<PasteOutcome, PasteError> {
-    let mut outcome = if can_paste {
-        PasteOutcome::Pasted
-    } else {
-        PasteOutcome::CopiedOnly
-    };
-    for (index, step) in steps.iter().enumerate() {
-        own_write(step);
-        match step {
-            Step::Text(text) => clipboard.set_text(text)?,
-            Step::Image(path) => clipboard.set_image(path)?,
+    if !can_paste {
+        if let Some(last) = steps.last() {
+            write_step(last, clipboard, &mut own_write)?;
         }
-        if can_paste {
-            if index == 0 {
-                before_keys();
+        return Ok(PasteOutcome::CopiedOnly);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        write_step(step, clipboard, &mut own_write)?;
+        if index == 0 {
+            before_keys();
+        }
+        thread::sleep(Duration::from_millis(150));
+        if keys.paste_shortcut().is_err() {
+            if let Some(last) = steps.last().filter(|_| index + 1 < steps.len()) {
+                write_step(last, clipboard, &mut own_write)?;
             }
-            thread::sleep(Duration::from_millis(150));
-            if keys.paste_shortcut().is_err() {
-                outcome = PasteOutcome::CopiedOnly;
-                break;
-            }
+            return Ok(PasteOutcome::CopiedOnly);
         }
         if index + 1 < steps.len() {
             thread::sleep(Duration::from_millis(150));
         }
     }
-    Ok(outcome)
+    Ok(PasteOutcome::Pasted)
 }
 
 fn asset_path(url: &str) -> Option<PathBuf> {
@@ -301,9 +319,115 @@ mod tests {
             self.0 = Some(text.to_string());
             Ok(())
         }
-        fn set_image(&mut self, _: &std::path::Path) -> Result<(), PasteError> {
+        fn set_image(&mut self, image: &ImageData) -> Result<(), PasteError> {
+            self.0 = Some(format!("image {}x{}", image.width, image.height));
             Ok(())
         }
+    }
+
+    /// A 2x1 PNG in a fresh temp dir; the caller removes the dir.
+    fn temp_png() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("khapun-paste-{}", rand::random::<u64>()));
+        let media = crate::media::MediaStore::new(&dir).unwrap();
+        let (path, _) = media.save_png(&[1, 2, 3, 255, 4, 5, 6, 255], 2, 1).unwrap();
+        (dir, path)
+    }
+
+    /// Fails the shortcut from the `fail_from`-th call on.
+    struct CountingKeystrokes {
+        calls: usize,
+        fail_from: usize,
+    }
+
+    impl Keystrokes for CountingKeystrokes {
+        fn paste_shortcut(&mut self) -> Result<(), PasteError> {
+            self.calls += 1;
+            if self.calls >= self.fail_from {
+                Err(PasteError::Keystrokes)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn marks(written: &[String]) -> Vec<&str> {
+        written.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn steps_paste_in_order_and_mark_each_write_as_our_own() {
+        let (dir, png) = temp_png();
+        let steps = [Step::Text("a".into()), Step::Image(png)];
+        let mut clipboard = FakeClipboard::default();
+        let mut keys = CountingKeystrokes {
+            calls: 0,
+            fail_from: usize::MAX,
+        };
+        let mut written = Vec::new();
+        let outcome = execute_steps(
+            &steps,
+            &mut clipboard,
+            &mut keys,
+            || {},
+            |w| {
+                written.push(match w {
+                    Written::Text(t) => format!("text {t}"),
+                    Written::Image => "image".to_string(),
+                })
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        assert_eq!(keys.calls, 2);
+        assert_eq!(marks(&written), ["text a", "image"]);
+        assert_eq!(clipboard.0.as_deref(), Some("image 2x1"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_shortcut_leaves_the_last_item_on_the_clipboard() {
+        let (dir, png) = temp_png();
+        let steps = [
+            Step::Text("a".into()),
+            Step::Text("b".into()),
+            Step::Image(png),
+        ];
+        let mut clipboard = FakeClipboard::default();
+        let mut keys = CountingKeystrokes {
+            calls: 0,
+            fail_from: 1,
+        };
+        let mut written = 0;
+        let outcome = execute_steps(
+            &steps,
+            &mut clipboard,
+            &mut keys,
+            || {},
+            |_| written += 1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert_eq!(keys.calls, 1);
+        assert_eq!(written, 2);
+        assert_eq!(clipboard.0.as_deref(), Some("image 2x1"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn without_paste_permission_only_the_last_item_is_copied() {
+        let steps = [Step::Text("a".into()), Step::Text("b".into())];
+        let mut clipboard = FakeClipboard::default();
+        let mut keys = CountingKeystrokes {
+            calls: 0,
+            fail_from: usize::MAX,
+        };
+        let outcome =
+            execute_steps(&steps, &mut clipboard, &mut keys, || {}, |_| {}, false).unwrap();
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert_eq!(keys.calls, 0);
+        assert_eq!(clipboard.0.as_deref(), Some("b"));
     }
 
     #[derive(Default)]

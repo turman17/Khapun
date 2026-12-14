@@ -133,9 +133,23 @@ jobs:
       # Stable-identity signing with an "Apple Development" certificate (see RELEASING.md): keeps
       # the Accessibility grant across updates. Needs no paid account, but cannot notarize.
       # Falls back to ad-hoc (no secrets) below when APPLE_CERTIFICATE_P12 is not set.
+      # `secrets` is not allowed in a step `if:`, so this step turns "is the secret set" into an
+      # output; the secret itself stays scoped to the steps that need it.
+      - name: Check for the signing certificate secret
+        id: has-cert
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_P12" ]; then
+            echo "has_cert=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cert=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Import the Apple Development signing certificate
         id: apple-cert
-        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 != ''
+        if: runner.os == 'macOS' && steps.has-cert.outputs.has_cert == 'true'
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
