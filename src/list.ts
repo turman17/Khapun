@@ -11,6 +11,8 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { svg } from "./icons";
 import * as ipc from "./ipc";
+import { isHistoryLocked, resetHistory } from "./ipc-ext";
+import { lockedPanel } from "./locked";
 import { SEPARATORS, type Entry, type Separator } from "./ipc";
 import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
@@ -125,6 +127,8 @@ export interface Api {
   onFocusChanged(handler: (focused: boolean) => void): Promise<UnlistenFn>;
   /** Restore the last window size and save it on every resize. */
   persistSize(): Promise<void>;
+  /** Drops a history that can no longer be decrypted. */
+  resetHistory(): Promise<void>;
 }
 
 function tauriApi(): Api {
@@ -141,6 +145,7 @@ function tauriApi(): Api {
     pasteEntries: ipc.pasteEntries,
     copyEntries: ipc.copyEntries,
     onHistoryChanged: ipc.onHistoryChanged,
+    resetHistory,
     openAccessibilitySettings: () => invoke("open_accessibility_settings"),
     hideWindow: () => win.hide(),
     async showHistory() {
@@ -478,15 +483,39 @@ export function mountList(cfg: ListConfig): ListView {
     selection.setVisible(loaded.map((e) => e.id));
   }
 
+  /** The list was replaced by the "can't be unlocked" panel. */
+  let locked = false;
+
+  function showLocked(): void {
+    locked = true;
+    window.clearTimeout(copyTimer);
+    selection.clear();
+    menu.close();
+    const panel = lockedPanel({
+      reset: () => api.resetHistory().then(() => location.reload()),
+      // Closing only hides the window; nothing else is called.
+      quit: () => void api.hideWindow().catch((e: unknown) => reportError("Could not close", e)),
+    });
+    panel.dataset.tauriDragRegion = "";
+    root.replaceChildren(panel);
+  }
+
   let seq = 0;
   async function refresh(): Promise<void> {
     if (cfg.busy?.()) return;
     const mine = ++seq;
     try {
       const loaded = (await cfg.load(search.value)).filter((e) => !pendingRemoval.has(e.id));
-      if (mine === seq && !cfg.busy?.()) render(loaded);
+      // The key came back (or the history was reset elsewhere): rebuild the list.
+      if (locked) location.reload();
+      else if (mine === seq && !cfg.busy?.()) render(loaded);
     } catch (error) {
-      if (mine === seq) reportError("Could not load entries", error);
+      if (mine !== seq) return;
+      if (isHistoryLocked(error)) {
+        if (!locked) showLocked();
+      } else {
+        reportError("Could not load entries", error);
+      }
     }
   }
 
@@ -615,6 +644,8 @@ export function mountList(cfg: ListConfig): ListView {
   });
 
   window.addEventListener("keydown", (e) => {
+    // The locked panel has only its buttons; Escape still hides below.
+    if (locked && e.code !== "Escape") return;
     const t = e.target;
     // Inline editors keep their own keys.
     if (t instanceof HTMLInputElement && t !== search) return;

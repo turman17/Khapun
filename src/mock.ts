@@ -2,8 +2,12 @@
 // browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
 // makes paste report "copiedOnly". Not shared between the two pages.
 // `mockSettingsApi()` backs the Welcome and Settings pages the same way;
-// `?ax=denied` reports Accessibility as not granted.
-import { DEFAULT_SETTINGS, type Entry, type PermissionStatus, type Separator, type Settings, type SettingsApi } from "./ipc";
+// `?ax=denied` reports Accessibility as not granted. Settings are shared by
+// every mock tab (localStorage + BroadcastChannel stand in for `settings-changed`);
+// a shortcut ending in X is reported as "Already in use".
+// `?locked=1` makes the history undecryptable until "Start a fresh history".
+import { DEFAULT_SETTINGS, type Entry, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
+import { HISTORY_LOCKED, type ExtApi } from "./ipc-ext";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -19,6 +23,21 @@ const SAMPLES = [
 ];
 
 const SOURCES = ["Safari", "Terminal", "Visual Studio Code", null, "Slack"];
+
+const RESET_KEY = "khapun.mock.reset";
+const SETTINGS_KEY = "khapun.mock.settings";
+const CHANNEL = "khapun.mock.settings-changed";
+
+/** `?locked=1` until reset_history ran in this tab session. */
+function mockLocked(): boolean {
+  return new URLSearchParams(location.search).get("locked") === "1" && sessionStorage.getItem(RESET_KEY) === null;
+}
+
+function mockReset(): Promise<void> {
+  sessionStorage.setItem(RESET_KEY, "1");
+  console.info("[mock] reset history");
+  return Promise.resolve();
+}
 
 export function mockApi(): Api {
   const params = new URLSearchParams(location.search);
@@ -77,8 +96,12 @@ export function mockApi(): Api {
   const changed = (): void => listeners.forEach((h) => h());
   const copy = <T>(v: T): Promise<T> => Promise.resolve(structuredClone(v));
 
+  if (sessionStorage.getItem(RESET_KEY) !== null) entries = [];
+
   return {
     listEntries({ filter, favoritesOnly }) {
+      // Tauri rejects with the bare string.
+      if (mockLocked()) return Promise.reject(HISTORY_LOCKED);
       const q = filter.trim().toLowerCase();
       const base = favoritesOnly ? favorites() : entries;
       return copy(base.filter((e) => q === "" || (!e.isSecret && e.content.toLowerCase().includes(q))));
@@ -156,6 +179,7 @@ export function mockApi(): Api {
     persistSize() {
       return Promise.resolve();
     },
+    resetHistory: mockReset,
     onFocusChanged(handler) {
       const focus = (): void => handler(true);
       const blur = (): void => handler(false);
@@ -171,15 +195,26 @@ export function mockApi(): Api {
 
 export function mockSettingsApi(): SettingsApi {
   const params = new URLSearchParams(location.search);
-  let settings: Settings = structuredClone(DEFAULT_SETTINGS);
+  const stored = localStorage.getItem(SETTINGS_KEY);
+  let settings: Settings = stored ? (JSON.parse(stored) as Settings) : structuredClone(DEFAULT_SETTINGS);
   const stats = { blockedCopies: 12, encrypted: settings.encryptHistory };
+  const channel = new BroadcastChannel(CHANNEL);
+  const publish = (): void => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    channel.postMessage(settings);
+  };
+  // Pick up saves from other mock tabs.
+  const latest = (): Settings => {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    return raw ? (JSON.parse(raw) as Settings) : settings;
+  };
   const permissions: PermissionStatus[] = [
     {
       kind: "accessibility",
       state: params.get("ax") === "denied" ? "notGranted" : "granted",
       detail: "Needed to paste for you; without it Khapun only copies.",
     },
-    { kind: "keychain", state: "notNeeded", detail: "The encryption key is stored on first use." },
+    { kind: "keychain", state: "notGranted", detail: "Holds the key that encrypts your history." },
   ];
   const copy = <T>(v: T): Promise<T> => Promise.resolve(structuredClone(v));
   const log = (what: string, ...args: unknown[]): Promise<void> => {
@@ -188,13 +223,17 @@ export function mockSettingsApi(): SettingsApi {
   };
 
   return {
-    getSettings: () => copy(settings),
+    getSettings: () => copy((settings = latest())),
     setSettings(next) {
       if (next.historyCap < 100 || next.historyCap > 2000) {
         return Promise.reject(new Error("History size must be between 100 and 2000"));
       }
+      for (const key of ["hotkeyHistory", "hotkeyFavorites", "hotkeyPasteLast"] as const) {
+        if (next[key]?.endsWith("+X")) return Promise.reject(`${key}: Already in use`);
+      }
       settings = structuredClone(next);
       stats.encrypted = settings.encryptHistory;
+      publish();
       return copy(settings);
     },
     permissionStatus: () => copy(permissions),
@@ -204,14 +243,16 @@ export function mockSettingsApi(): SettingsApi {
       return log("open permission", kind);
     },
     completeOnboarding() {
-      settings.onboarded = true;
+      settings = { ...latest(), onboarded: true };
+      publish();
       return log("complete onboarding");
     },
     clearHistory: () => log("clear history"),
-    securityStats: () => copy(stats),
+    securityStats: () => copy<SecurityStats & { locked: boolean }>({ ...stats, locked: mockLocked() }),
     setEncryption(enabled) {
-      settings.encryptHistory = enabled;
+      settings = { ...latest(), encryptHistory: enabled };
       stats.encrypted = enabled;
+      publish();
       return copy(stats);
     },
     pasteLast: () => log("paste last"),
@@ -219,5 +260,17 @@ export function mockSettingsApi(): SettingsApi {
       location.href = label === "history" ? "/index.html" : `/${label}.html`;
       return Promise.resolve();
     },
+  };
+}
+
+export function mockExtApi(): ExtApi {
+  return {
+    resetHistory: mockReset,
+    onSettingsChanged(handler) {
+      const channel = new BroadcastChannel(CHANNEL);
+      channel.onmessage = (e: MessageEvent<Settings>) => handler(e.data);
+      return Promise.resolve(() => channel.close());
+    },
+    appVersion: () => Promise.resolve("0.1.0"),
   };
 }

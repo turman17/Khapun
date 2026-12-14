@@ -2,18 +2,22 @@
 // closing the window early shows the tour again next launch.
 import { DEFAULT_SETTINGS } from "./ipc";
 import { SettingsModel, currentOs, el, errorText, fieldRow, keyCapsEl, loadBackend, permissionCards, showError, switchEl } from "./form";
+import { splitFieldError } from "./ipc-ext";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
 
-const { api, hideWindow } = await loadBackend();
+const { api, ext, hideWindow } = await loadBackend();
 const mac = currentOs() === "mac";
 const model = new SettingsModel(api, await api.getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)));
 const cards = permissionCards(api);
+void ext.onSettingsChanged((settings) => model.replace(settings));
 
 interface Step {
   title: string;
   render(body: HTMLElement): void;
+  /** Re-render when another window changes settings while this step is shown. */
+  showsSettings?: boolean;
   onShow?(): void;
   onHide?(): void;
 }
@@ -53,6 +57,7 @@ const steps: Step[] = [
   },
   {
     title: "Options",
+    showsSettings: true,
     render(body) {
       const s = model.current;
       const rows = [
@@ -60,7 +65,7 @@ const steps: Step[] = [
         option("Encrypt history", "History on disk is unreadable without the key in your keychain.", s.encryptHistory, async (on) => {
           try {
             const stats = await api.setEncryption(on);
-            model.current = { ...model.current, encryptHistory: stats.encrypted };
+            model.replace({ ...model.current, encryptHistory: stats.encrypted });
             return null;
           } catch (e) {
             return errorText(e);
@@ -71,9 +76,9 @@ const steps: Step[] = [
           "Skip copies marked as concealed and copies from 1Password, Bitwarden and similar apps.",
           s.honourConcealed && s.ignoredApps.length > 0,
           (on) =>
-            model.save(
+            model.save((fresh) =>
               on
-                ? { honourConcealed: true, ignoredApps: model.current.ignoredApps.length > 0 ? model.current.ignoredApps : [...DEFAULT_SETTINGS.ignoredApps] }
+                ? { honourConcealed: true, ignoredApps: fresh.ignoredApps.length > 0 ? fresh.ignoredApps : [...DEFAULT_SETTINGS.ignoredApps] }
                 : { honourConcealed: false, ignoredApps: [] },
             ),
         ),
@@ -85,6 +90,7 @@ const steps: Step[] = [
   },
   {
     title: "You're all set",
+    showsSettings: true,
     render(body) {
       const line = el("p", "done-line");
       line.append("Press ", keyCapsEl(model.current.hotkeyHistory, mac), " to open your history.");
@@ -97,7 +103,7 @@ function option(title: string, hint: string, on: boolean, save: (on: boolean) =>
   let error: HTMLElement | null = null;
   const toggle = switchEl(title, on, async (value) => {
     const message = await save(value);
-    if (error) showError(error, message);
+    if (error) showError(error, message === null ? null : splitFieldError(message).text);
     return message === null;
   });
   const field = fieldRow(title, hint, toggle);
@@ -148,6 +154,14 @@ function show(i: number): void {
   showError(stepError, null);
   next.focus();
 }
+
+model.subscribe(() => {
+  const step = steps[index];
+  // Skip while a switch is saving; its own result settles the row.
+  if (!step?.showsSettings || body.querySelector("button:disabled")) return;
+  body.replaceChildren();
+  step.render(body);
+});
 
 back.addEventListener("click", () => show(Math.max(0, index - 1)));
 next.addEventListener("click", () => {

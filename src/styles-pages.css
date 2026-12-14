@@ -1,11 +1,16 @@
-/* Welcome and Settings windows. Loaded after styles.css and reuses its tokens. */
+/* Welcome and Settings windows, plus the shared controls (buttons, confirm,
+   locked panel) History and Favorites use. Loaded after styles.css. */
 
 #app.page {
   grid-template-rows: none;
 }
 
+/* A flex column, not grid rows: WebKit (Safari, the macOS webview) laid out
+   the scrolling step body in a grid row but painted only its first ~56px,
+   so step 1 showed a clipped title and no body. */
 #app[data-window="welcome"] {
-  grid-template-rows: minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
 }
 
 #app[data-window="settings"] {
@@ -207,6 +212,75 @@ textarea {
   font-size: 13px;
 }
 
+/* ---- history can't be unlocked ---- */
+
+.locked {
+  grid-row: 1 / -1;
+  align-self: center;
+  justify-self: center;
+  max-width: 420px;
+  padding: 24px;
+  text-align: center;
+}
+
+.locked-title {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.locked-text {
+  margin: 0 0 18px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.locked-actions,
+.locked-confirm {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.locked-confirm {
+  flex-wrap: wrap;
+  margin-top: 0;
+}
+
+.locked-confirm .confirm-text {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+}
+
+.locked .field-error {
+  margin-top: 12px;
+}
+
+/* Settings › Security: the panel sits in the group box, left-aligned. */
+.group-box > .locked {
+  justify-self: stretch;
+  max-width: none;
+  padding: 14px;
+  text-align: left;
+}
+
+.group-box > .locked .locked-actions,
+.group-box > .locked .locked-confirm {
+  justify-content: flex-start;
+}
+
+.locked-box {
+  margin-bottom: 12px;
+}
+
+.platform-note {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--glyph-bg);
+  font-size: 13px;
+}
+
 /* ---- hotkey recorder ---- */
 
 .recorder-wrap {
@@ -362,6 +436,7 @@ textarea {
 /* ---- welcome ---- */
 
 .welcome-content {
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   padding: 36px 44px 12px;
