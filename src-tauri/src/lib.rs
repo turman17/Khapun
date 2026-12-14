@@ -17,14 +17,20 @@ pub mod watcher;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use commands::AppState;
 use ipc::{Settings, WindowLabel};
+use secrets::SecretStore;
 use store::Store;
 use watcher::WatcherFlags;
+
+/// How often expired entries are dropped when a retention period is set.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub const HISTORY_WINDOW: &str = "history";
 pub const FAVORITES_WINDOW: &str = "favorites";
@@ -64,29 +70,54 @@ fn register_hotkeys(app: &AppHandle, settings: &Settings) {
     }
 }
 
-/// Open the history database in `dir`, creating the dir.
-fn open_store(dir: &Path) -> Result<Store, Box<dyn std::error::Error>> {
+/// Open the history database in `dir` (creating the dir) with the History cap
+/// and encryption from `settings`. If the keychain refuses the key, History
+/// stays readable but unencrypted, and Settings shows encryption as off.
+fn open_store(
+    dir: &Path,
+    settings: &Settings,
+    secrets: &dyn SecretStore,
+) -> Result<Store, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
-    Ok(Store::open(dir.join("khapun.db"))?)
+    let mut store = Store::open(dir.join("khapun.db"))?;
+    store.set_cap(settings.history_cap as usize);
+    // Also encrypts rows from before encryption existed, or decrypts rows
+    // left from when it was on.
+    if let Err(err) = commands::apply_encryption(&mut store, secrets, settings.encrypt_history) {
+        eprintln!("khapun: history encryption setting not applied: {err}");
+    }
+    Ok(store)
 }
 
-/// Record each new clipboard text, trim History to the cap, and notify windows.
+/// Record each new clipboard text (as a secret when the watcher says so),
+/// trim History to the cap, and notify windows.
 fn start_watcher(app: &AppHandle, flags: Arc<WatcherFlags>) {
     let app = app.clone();
-    watcher::spawn(flags, move |text, source_app| {
+    watcher::spawn_with_new_text(flags, move |new| {
         let state = app.state::<AppState>();
         let Ok(mut store) = state.store.lock() else {
             return;
         };
         let cap = state.settings().history_cap as usize;
-        let recorded = store
-            .record_with_source_app(&text, source_app.as_deref())
-            .and_then(|_| store.evict(cap));
+        let recorded = commands::record_copy(&mut store, state.secrets.as_ref(), new, cap);
         drop(store);
-        if recorded.is_ok() {
-            commands::notify_changed(&app);
+        match recorded {
+            Ok(()) => commands::notify_changed(&app),
+            Err(err) => eprintln!("khapun: copy not recorded: {err}"),
         }
     });
+}
+
+/// Drop expired entries now and then every [`RETENTION_INTERVAL`].
+fn start_retention(app: &AppHandle) {
+    let app = app.clone();
+    thread::Builder::new()
+        .name("khapun-retention".into())
+        .spawn(move || loop {
+            commands::apply_retention(&app);
+            thread::sleep(RETENTION_INTERVAL);
+        })
+        .expect("failed to start the retention thread");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -129,9 +160,11 @@ pub fn run() {
             let data_dir = handle.path().app_data_dir()?;
             let settings = settings::load(&data_dir);
             let flags = Arc::new(WatcherFlags::default());
+            flags.update_config(commands::watcher_config(&settings));
+            let secrets = secrets::KeyringStore;
             app.manage(AppState {
-                store: Mutex::new(open_store(&data_dir)?),
-                secrets: Box::new(secrets::KeyringStore),
+                store: Mutex::new(open_store(&data_dir, &settings, &secrets)?),
+                secrets: Box::new(secrets),
                 flags: flags.clone(),
                 settings: RwLock::new(settings.clone()),
                 data_dir,
@@ -139,6 +172,7 @@ pub fn run() {
             register_hotkeys(handle, &settings);
             tray::build(handle)?;
             start_watcher(handle, flags);
+            start_retention(handle);
             if !settings.onboarded {
                 commands::open(handle, WindowLabel::Welcome);
             }

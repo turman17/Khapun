@@ -17,3 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Secret favorites: content stored in the OS keychain, masked in the list, excluded from search.
 - Tray menu: Open History, Open Favorites, Pause capture, Launch at login, Quit.
 - `scripts/verify.sh` and CI building macOS, Windows and Ubuntu from one codebase.
+- Welcome window on first launch: what Khapun does, permission status with links to the system panes, starting options; reopen it from the tray.
+- Settings window (tray > Settings…): launch at login, history size (100–2000), retention (forever, 7, 30, 90 days, checked hourly), default separator, clear history.
+- Configurable hotkeys for History, Favorites and an optional "paste last entry", recorded in Settings; a shortcut in use elsewhere is refused and the old one kept.
+- Copies marked concealed by password managers, or made in an ignored app, are not recorded; a counter shows how many were blocked; optionally keep them as Secrets.
+- History encrypted at rest (AES-256-GCM, key in the OS keychain), on by default; existing history is encrypted on first launch and can be turned off in Settings.
+- Tray template icon and matching app icon.
+- Tag-driven installers for macOS (dmg), Windows (exe, msi) and Linux (deb, AppImage).
