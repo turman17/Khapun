@@ -2,11 +2,12 @@
 //! copy once. The paste engine marks its own write with [`WatcherFlags::expect_own_write`]
 //! so that text is not recorded; the tray toggles `paused`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::clipboard_meta::{ClipboardMeta, OsClipboardMeta};
 use crate::store::content_hash;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -29,15 +30,60 @@ impl ClipboardSource for ArboardSource {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WatcherConfig {
+    pub honour_concealed: bool,
+    pub ignored_apps: Vec<String>,
+    pub ignored_as_secret: bool,
+}
+
+impl Default for WatcherConfig {
+    fn default() -> Self {
+        Self {
+            honour_concealed: true,
+            ignored_apps: vec![
+                "1Password".into(),
+                "Bitwarden".into(),
+                "KeePassXC".into(),
+                "Dashlane".into(),
+                "LastPass".into(),
+                "NordPass".into(),
+                "Proton Pass".into(),
+                "Enpass".into(),
+                "Keychain Access".into(),
+                "Passwords".into(),
+            ],
+            ignored_as_secret: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WatcherFlags {
     pub paused: AtomicBool,
+    pub blocked: AtomicU64,
+    config: Mutex<WatcherConfig>,
     /// Hash of the text the paste engine is about to write; the watcher skips
     /// that one change and clears the marker.
     own_write: Mutex<Option<String>>,
 }
 
 impl WatcherFlags {
+    pub fn config(&self) -> WatcherConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn update_config(&self, config: WatcherConfig) {
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    pub fn blocked_count(&self) -> u64 {
+        self.blocked.load(Ordering::SeqCst)
+    }
+
     /// Mark `text` as our own clipboard write so it is not recorded.
     pub fn expect_own_write(&self, text: &str) {
         *self.lock_own_write() = Some(content_hash(text));
@@ -52,48 +98,101 @@ impl WatcherFlags {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewText {
+    pub text: String,
+    pub source_app: Option<String>,
+    pub as_secret: bool,
+}
+
 pub struct Watcher {
     flags: Arc<WatcherFlags>,
+    last_blocked_token: Option<u64>,
+    blocked_without_token: bool,
 }
 
 impl Watcher {
     pub fn new(flags: Arc<WatcherFlags>) -> Self {
-        Self { flags }
+        Self {
+            flags,
+            last_blocked_token: None,
+            blocked_without_token: false,
+        }
     }
 
     /// Remember what is on the clipboard at launch so it is not recorded.
-    pub fn prime(&self, source: &mut dyn ClipboardSource, last_hash: &mut Option<String>) {
+    pub fn prime(&mut self, source: &mut dyn ClipboardSource, last_hash: &mut Option<String>) {
+        self.prime_with(source, &Unconcealed, None, last_hash);
+    }
+
+    pub fn prime_with(
+        &mut self,
+        source: &mut dyn ClipboardSource,
+        meta: &dyn ClipboardMeta,
+        source_app: Option<&str>,
+        last_hash: &mut Option<String>,
+    ) {
+        let config = self.flags.config();
+        if (config.honour_concealed && meta.concealed())
+            || (source_app.is_some_and(|app| is_ignored_app(&config.ignored_apps, app))
+                && !config.ignored_as_secret)
+        {
+            self.count_blocked(meta);
+            *last_hash = None;
+            return;
+        }
+        self.clear_blocked_marker();
         *last_hash = source.read_text().map(|text| content_hash(&text));
     }
 
-    /// Read the clipboard once and return its text if it changed since the
-    /// last poll and should be recorded. The hash is updated even when the
-    /// change is dropped (paused, own write, blank), so it is never reported
-    /// later.
+    /// Compatibility wrapper for callers that only need the clipboard text.
     pub fn poll_once(
         &mut self,
         source: &mut dyn ClipboardSource,
         last_hash: &mut Option<String>,
     ) -> Option<String> {
+        self.poll_once_with(source, &Unconcealed, None, last_hash)
+            .map(|new| new.text)
+    }
+
+    /// Check metadata and source app before reading clipboard text where possible.
+    pub fn poll_once_with(
+        &mut self,
+        source: &mut dyn ClipboardSource,
+        meta: &dyn ClipboardMeta,
+        source_app: Option<String>,
+        last_hash: &mut Option<String>,
+    ) -> Option<NewText> {
+        let config = self.flags.config();
+        if config.honour_concealed && meta.concealed() {
+            self.count_blocked(meta);
+            *last_hash = None;
+            self.flags.clear_own_write();
+            return None;
+        }
+        let ignored = source_app
+            .as_deref()
+            .is_some_and(|app| is_ignored_app(&config.ignored_apps, app));
+        if ignored && !config.ignored_as_secret {
+            self.count_blocked(meta);
+            *last_hash = None;
+            self.flags.clear_own_write();
+            return None;
+        }
+        self.clear_blocked_marker();
         let Some(text) = source.read_text() else {
-            // Non-text copy: the next text copy counts as new, even if it
-            // matches the last one, so it is bumped to the top.
             *last_hash = None;
             return None;
         };
         let hash = content_hash(&text);
         let mut own_write = self.flags.lock_own_write();
         if last_hash.as_deref() == Some(hash.as_str()) {
-            // Pasting the text already on the clipboard changes nothing;
-            // drop the marker so it cannot swallow a later copy.
             if own_write.as_deref() == Some(hash.as_str()) {
                 *own_write = None;
             }
             return None;
         }
         *last_hash = Some(hash);
-        // Any change consumes the marker: either it was our write, or the
-        // user copied something else and the marker is stale.
         if own_write.take() == *last_hash {
             return None;
         }
@@ -101,8 +200,50 @@ impl Watcher {
         if self.flags.paused.load(Ordering::SeqCst) || text.trim().is_empty() {
             return None;
         }
-        Some(text)
+        Some(NewText {
+            text,
+            source_app,
+            as_secret: ignored && config.ignored_as_secret,
+        })
     }
+
+    fn count_blocked(&mut self, meta: &dyn ClipboardMeta) {
+        match meta.change_token() {
+            Some(token) => {
+                if self.last_blocked_token != Some(token) {
+                    self.flags.blocked.fetch_add(1, Ordering::SeqCst);
+                }
+                self.last_blocked_token = Some(token);
+                self.blocked_without_token = false;
+            }
+            None if !self.blocked_without_token => {
+                self.flags.blocked.fetch_add(1, Ordering::SeqCst);
+                self.blocked_without_token = true;
+            }
+            None => {}
+        }
+    }
+
+    fn clear_blocked_marker(&mut self) {
+        self.last_blocked_token = None;
+        self.blocked_without_token = false;
+    }
+}
+
+struct Unconcealed;
+
+impl ClipboardMeta for Unconcealed {
+    fn concealed(&self) -> bool {
+        false
+    }
+}
+
+fn is_ignored_app(ignored_apps: &[String], app: &str) -> bool {
+    let app = app.trim().to_lowercase();
+    ignored_apps.iter().any(|ignored| {
+        let needle = ignored.trim().to_lowercase();
+        !needle.is_empty() && app.contains(&needle)
+    })
 }
 
 /// Poll the system clipboard every [`POLL_INTERVAL`] on a background thread,
@@ -110,6 +251,16 @@ impl Watcher {
 pub fn spawn(
     flags: Arc<WatcherFlags>,
     on_new: impl Fn(String, Option<String>) + Send + 'static,
+) -> JoinHandle<()> {
+    spawn_with_new_text(flags, move |new_text| {
+        on_new(new_text.text, new_text.source_app)
+    })
+}
+
+/// Spawn a watcher that preserves the secret marker for the storage caller.
+pub fn spawn_with_new_text(
+    flags: Arc<WatcherFlags>,
+    on_new: impl Fn(NewText) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("khapun-watcher".into())
@@ -119,18 +270,24 @@ pub fn spawn(
             let mut last_hash = None;
             let mut primed = false;
             loop {
-                // The clipboard can be briefly unavailable (e.g. no display
-                // yet on Linux); retry on the next tick.
                 if source.is_none() {
                     source = ArboardSource::new().ok();
                 }
                 if let (false, Some(src)) = (primed, source.as_mut()) {
-                    watcher.prime(src, &mut last_hash);
+                    watcher.prime_with(
+                        src,
+                        &OsClipboardMeta,
+                        crate::frontmost::frontmost_app_name().as_deref(),
+                        &mut last_hash,
+                    );
                     primed = true;
                 }
                 if let Some(src) = source.as_mut() {
-                    if let Some(text) = watcher.poll_once(src, &mut last_hash) {
-                        on_new(text, crate::frontmost::frontmost_app_name());
+                    let source_app = crate::frontmost::frontmost_app_name();
+                    if let Some(new_text) =
+                        watcher.poll_once_with(src, &OsClipboardMeta, source_app, &mut last_hash)
+                    {
+                        on_new(new_text);
                     }
                 }
                 thread::sleep(POLL_INTERVAL);
@@ -158,6 +315,26 @@ mod tests {
         }
     }
 
+    struct FakeMeta(bool);
+
+    impl ClipboardMeta for FakeMeta {
+        fn concealed(&self) -> bool {
+            self.0
+        }
+    }
+
+    struct VersionedMeta(u64);
+
+    impl ClipboardMeta for VersionedMeta {
+        fn concealed(&self) -> bool {
+            true
+        }
+
+        fn change_token(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
     fn setup() -> (Arc<WatcherFlags>, Watcher, FakeSource, Option<String>) {
         let flags = Arc::new(WatcherFlags::default());
         (
@@ -168,114 +345,247 @@ mod tests {
         )
     }
 
+    fn poll(
+        watcher: &mut Watcher,
+        src: &mut FakeSource,
+        app: Option<&str>,
+        last: &mut Option<String>,
+    ) -> Option<NewText> {
+        watcher.poll_once_with(src, &FakeMeta(false), app.map(str::to_owned), last)
+    }
+
     #[test]
     fn change_detected_once() {
         let (_, mut w, mut src, mut last) = setup();
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        assert_eq!(poll(&mut w, &mut src, None, &mut last), None);
         src.copy("hello");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("hello"));
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
-        src.copy("world");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("world"));
+        assert_eq!(
+            poll(&mut w, &mut src, None, &mut last).unwrap().text,
+            "hello"
+        );
+        assert_eq!(poll(&mut w, &mut src, None, &mut last), None);
+    }
+
+    #[test]
+    fn concealed_copy_is_skipped_before_text_read_and_counted() {
+        struct Unreadable;
+        impl ClipboardSource for Unreadable {
+            fn read_text(&mut self) -> Option<String> {
+                panic!("concealed clipboard was read")
+            }
+        }
+        let (flags, mut watcher, mut src, mut last) = setup();
+        assert!(watcher
+            .poll_once_with(&mut Unreadable, &FakeMeta(true), None, &mut last)
+            .is_none());
+        assert_eq!(flags.blocked_count(), 1);
+        assert!(watcher
+            .poll_once_with(&mut Unreadable, &FakeMeta(true), None, &mut last)
+            .is_none());
+        assert_eq!(flags.blocked_count(), 1);
+        src.copy("not concealed");
+        assert_eq!(
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "not concealed"
+        );
+    }
+
+    #[test]
+    fn blocked_count_tracks_distinct_clipboard_change_tokens() {
+        struct Unreadable;
+        impl ClipboardSource for Unreadable {
+            fn read_text(&mut self) -> Option<String> {
+                panic!("concealed clipboard was read")
+            }
+        }
+        let (flags, mut watcher, _, mut last) = setup();
+        for token in [17, 17, 18] {
+            watcher.poll_once_with(&mut Unreadable, &VersionedMeta(token), None, &mut last);
+        }
+        assert_eq!(flags.blocked_count(), 2);
+    }
+
+    #[test]
+    fn ignored_app_match_is_case_insensitive_substring_and_counted() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        src.copy("password");
+        assert!(poll(
+            &mut watcher,
+            &mut src,
+            Some("com.bitwarden.desktop"),
+            &mut last
+        )
+        .is_none());
+        assert_eq!(flags.blocked_count(), 1);
+    }
+
+    #[test]
+    fn ignored_app_can_be_recorded_as_secret() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        let mut config = flags.config();
+        config.ignored_as_secret = true;
+        flags.update_config(config);
+        src.copy("password");
+        let result = poll(&mut watcher, &mut src, Some("Bitwarden"), &mut last).unwrap();
+        assert!(result.as_secret);
+        assert_eq!(flags.blocked_count(), 0);
+    }
+
+    #[test]
+    fn non_ignored_app_is_recorded_normally() {
+        let (_, mut watcher, mut src, mut last) = setup();
+        src.copy("normal");
+        let result = poll(&mut watcher, &mut src, Some("TextEdit"), &mut last).unwrap();
+        assert!(!result.as_secret);
+    }
+
+    #[test]
+    fn concealed_check_can_be_disabled_live() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        let mut config = flags.config();
+        config.honour_concealed = false;
+        flags.update_config(config);
+        src.copy("allowed by setting");
+        let result = watcher
+            .poll_once_with(&mut src, &FakeMeta(true), None, &mut last)
+            .unwrap();
+        assert_eq!(result.text, "allowed by setting");
+        assert_eq!(flags.blocked_count(), 0);
+    }
+
+    #[test]
+    fn live_ignore_config_applies_to_the_next_poll() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        let mut config = flags.config();
+        config.ignored_apps.clear();
+        flags.update_config(config);
+        src.copy("copy");
+        assert!(poll(&mut watcher, &mut src, Some("Bitwarden"), &mut last).is_some());
+
+        let mut config = flags.config();
+        config.ignored_apps.push(" bitwarden ".into());
+        flags.update_config(config);
+        src.copy("next copy");
+        assert!(poll(&mut watcher, &mut src, Some("Bitwarden"), &mut last).is_none());
+        assert_eq!(flags.blocked_count(), 1);
+    }
+
+    #[test]
+    fn paused_blank_and_own_write_are_skipped() {
+        let (flags, mut watcher, mut src, mut last) = setup();
+        flags.paused.store(true, Ordering::SeqCst);
+        src.copy("paused");
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
+        flags.paused.store(false, Ordering::SeqCst);
+        src.copy("  ");
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
+        flags.expect_own_write("own");
+        src.copy("own");
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
     }
 
     #[test]
     fn same_text_recopied_is_not_reemitted() {
-        let (_, mut w, mut src, mut last) = setup();
+        let (_, mut watcher, mut src, mut last) = setup();
         src.copy("a");
-        w.poll_once(&mut src, &mut last);
-        src.copy("a");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_some());
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
     }
 
     #[test]
-    fn paused_drops_changes_for_good() {
-        let (flags, mut w, mut src, mut last) = setup();
+    fn paused_changes_are_not_reported_after_unpausing() {
+        let (flags, mut watcher, mut src, mut last) = setup();
         flags.paused.store(true, Ordering::SeqCst);
-        src.copy("secret");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        src.copy("paused");
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         flags.paused.store(false, Ordering::SeqCst);
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("next");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("next"));
+        assert_eq!(
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "next"
+        );
     }
 
     #[test]
     fn own_write_skips_exactly_that_change() {
-        let (flags, mut w, mut src, mut last) = setup();
+        let (flags, mut watcher, mut src, mut last) = setup();
         src.copy("before");
-        w.poll_once(&mut src, &mut last);
-
+        poll(&mut watcher, &mut src, None, &mut last);
         flags.expect_own_write("pasted");
-        // No change yet: the marker stays armed.
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("pasted");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
-
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("user copy");
         assert_eq!(
-            w.poll_once(&mut src, &mut last).as_deref(),
-            Some("user copy")
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "user copy"
         );
     }
 
     #[test]
-    fn pasting_the_current_clipboard_text_does_not_swallow_the_next_copy() {
-        let (flags, mut w, mut src, mut last) = setup();
+    fn pasting_current_text_does_not_swallow_the_next_copy() {
+        let (flags, mut watcher, mut src, mut last) = setup();
         src.copy("foo");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("foo"));
-
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_some());
         flags.expect_own_write("foo");
-        src.copy("foo");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
-
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("bar");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("bar"));
+        assert_eq!(
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "bar"
+        );
     }
 
     #[test]
-    fn stale_own_write_marker_is_dropped_on_any_change() {
-        let (flags, mut w, mut src, mut last) = setup();
+    fn stale_own_write_marker_is_dropped_on_another_change() {
+        let (flags, mut watcher, mut src, mut last) = setup();
         flags.expect_own_write("never written");
         src.copy("user copy");
         assert_eq!(
-            w.poll_once(&mut src, &mut last).as_deref(),
-            Some("user copy")
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "user copy"
         );
         src.copy("never written");
         assert_eq!(
-            w.poll_once(&mut src, &mut last).as_deref(),
-            Some("never written")
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "never written"
         );
     }
 
     #[test]
     fn text_present_at_launch_is_not_recorded() {
-        let (_, mut w, mut src, mut last) = setup();
+        let (_, mut watcher, mut src, mut last) = setup();
         src.copy("copied before launch");
-        w.prime(&mut src, &mut last);
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        watcher.prime(&mut src, &mut last);
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("new");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("new"));
+        assert_eq!(
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "new"
+        );
     }
 
     #[test]
-    fn same_text_after_a_non_text_copy_is_reported_again() {
-        let (_, mut w, mut src, mut last) = setup();
+    fn same_text_after_non_text_copy_is_reported_again() {
+        let (_, mut watcher, mut src, mut last) = setup();
         src.copy("a");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("a"));
-        src.0 = None; // e.g. an image
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_some());
+        src.0 = None;
+        assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
         src.copy("a");
-        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("a"));
+        assert_eq!(
+            poll(&mut watcher, &mut src, None, &mut last).unwrap().text,
+            "a"
+        );
     }
 
     #[test]
     fn blank_text_is_ignored() {
-        let (_, mut w, mut src, mut last) = setup();
-        src.copy("  \n\t");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
-        src.copy("");
-        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        let (_, mut watcher, mut src, mut last) = setup();
+        for value in ["  \n\t", ""] {
+            src.copy(value);
+            assert!(poll(&mut watcher, &mut src, None, &mut last).is_none());
+        }
     }
 }
