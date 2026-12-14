@@ -1,16 +1,57 @@
-# Khapun
+<div align="center">
+  <img src="docs/design/logo.png" width="96" height="96" alt="Khapun icon">
 
-A clipboard manager that keeps everything you copy, numbered, so you can paste several things at once.
+  # Khapun
 
-Name: хапун, the Ukrainian folk "grabber" spirit — it grabs everything you copy.
+  Copy many things, paste them all at once.
 
-## What it does
+  хапун, the Ukrainian spirit that grabs what you copy.
 
-- **History.** Every text copy gets a numbered entry (newest = 1). Hold Shift and type digits to select entries by number — Shift+4, Shift+0 selects entry 40. Paste all selected in one click or Enter, joined with the separator you pick (newline, blank line, space, or nothing).
-- **Favorites.** A separate window for starred entries, with a label and manual order you set yourself.
-- **Secrets.** A favorite can be marked Secret: its content moves to the OS keychain, the list shows `••••••`, and search never matches it.
-- **Tray.** Open History, Open Favorites, Pause capture, Launch at login, Quit.
-- Plain text only, offline, no telemetry.
+  [![Release](https://img.shields.io/github/v/release/turman17/Khapun)](https://github.com/turman17/Khapun/releases/latest)
+  [![Downloads](https://img.shields.io/github/downloads/turman17/Khapun/total?label=downloads)](https://github.com/turman17/Khapun/releases)
+  [![CI](https://img.shields.io/github/actions/workflow/status/turman17/Khapun/ci.yml?branch=main)](https://github.com/turman17/Khapun/actions/workflows/ci.yml)
+  [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+  [![Platforms](https://img.shields.io/badge/platforms-macOS%2013%2B%20%C2%B7%20Windows%2010%2B%20%C2%B7%20Ubuntu%2022.04%2B-lightgrey)](#install)
+
+  **Download:**
+  [macOS (Apple silicon)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_aarch64.dmg) ·
+  [macOS (Intel)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_x64.dmg) ·
+  [Windows](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_x64-setup.exe) ·
+  [Linux (AppImage)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_amd64.AppImage) ·
+  [Linux (.deb)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_amd64.deb) ·
+  [All releases](https://github.com/turman17/Khapun/releases/latest)
+
+  First release is being prepared; links go live with v0.1.0.
+</div>
+
+![Khapun's History window in dark mode: numbered clipboard entries, selection circles and a live preview](docs/design/shots/history-dark.png)
+
+| Welcome | Settings |
+|---|---|
+| ![Welcome window, light mode: what Khapun does and its hotkeys](docs/design/shots/welcome-light.png) | ![Settings window, dark mode: General, Hotkeys, Security, Permissions](docs/design/shots/settings-dark.png) |
+
+## Status
+
+Hand-tested on macOS. Windows and Linux currently only compile and pass CI as of 0.1.0; they have not been run by hand yet.
+
+| Feature | macOS | Windows | Linux |
+|---|---|---|---|
+| History & multi-paste | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Direct paste (Accessibility) | tested | built in CI, not yet hand-tested | limited (Wayland) |
+| Password-manager blocking | tested | built in CI, not yet hand-tested | limited under Wayland |
+| Encrypted history | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Settings & hotkeys | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Launch at login | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+| Installers | tested | built in CI, not yet hand-tested | built in CI, not yet hand-tested |
+
+## How it works
+
+- A global hotkey opens History, with every copy numbered (newest = 1).
+- Hold Shift and type digits to select entries by number — multi-digit works while Shift stays held (Shift+4, Shift+0 selects entry 40).
+- Selected entries show a filled circle with their order; hover shows an empty circle to tick.
+- The clipboard keeps updating live while History is open, so a fresh copy appears as entry 1 without closing the window.
+- Enter pastes the selection, joined with your separator; Cmd/Ctrl+Enter copies it instead of pasting.
+- Favorites keep starred entries in their own window; a favorite can be marked Secret, moving its content to the OS keychain.
 
 ## Shortcuts
 
@@ -22,26 +63,22 @@ Name: хапун, the Ukrainian folk "grabber" spirit — it grabs everything yo
 | Shift+click | Select a range |
 | Cmd/Ctrl+A | Select all |
 | Enter | Paste the selection (or the highlighted entry if nothing is selected) |
+| Cmd/Ctrl+Enter | Copy the selection instead of pasting |
 | Esc | Clear selection, then close |
 
 ## Install
 
-Download one file for your system from the [latest release](https://github.com/turman17/Khapun/releases/latest):
-
 | System | Download | First run |
 |---|---|---|
-| macOS 13+, Apple silicon | `Khapun_<version>_aarch64.dmg` | Drag Khapun to Applications and open it. If macOS says it "cannot be opened" or "is damaged", run `xattr -dr com.apple.quarantine /Applications/Khapun.app` once in Terminal, then open it again. Grant Accessibility when the Welcome window asks. |
+| macOS 13+, Apple silicon | `Khapun_<version>_aarch64.dmg` | Drag Khapun to Applications and open it. If macOS says it "cannot be opened" or "is damaged", run `xattr -dr com.apple.quarantine /Applications/Khapun.app` once, then open it again. Grant Accessibility when the Welcome window asks. |
 | macOS 13+, Intel | `Khapun_<version>_x64.dmg` | Same as above. |
-| Windows 10+ (x64) | `Khapun_<version>_x64-setup.exe` (or the `.msi`) | Until the installer is signed, SmartScreen warns: click **More info → Run anyway**. |
+| Windows 10+ (x64) | `Khapun_<version>_x64-setup.exe` (or `.msi`) | Unsigned for now; SmartScreen shows **More info → Run anyway**. |
 | Ubuntu 22.04+ / Debian (x64) | `Khapun_<version>_amd64.deb` | `sudo apt install ./Khapun_<version>_amd64.deb` |
 | Other Linux (x64) | `Khapun_<version>_amd64.AppImage` | `chmod +x Khapun_*.AppImage`, then run it. |
 
 Homebrew on macOS: `brew install --cask turman17/tap/khapun`, then the same `xattr` line.
 
-Notes:
-
-- macOS builds are not notarized yet. After an update, macOS may ask for Accessibility again: remove the old Khapun entry in System Settings > Privacy & Security > Accessibility and add the new one.
-- Linux on Wayland: global hotkeys and synthesized paste depend on the compositor. Where they are unavailable, open Khapun from the tray; it copies the joined text for you to paste with Ctrl+V. An X11 session works fully.
+Linux on Wayland: global hotkeys and synthesized paste depend on the compositor. Where unavailable, open Khapun from the tray and it copies the joined text for you to paste with Ctrl+V. X11 works fully.
 
 ### Build from source
 
@@ -51,53 +88,33 @@ bun tauri dev      # run locally
 bun tauri build    # release build; installers land in src-tauri/target/release/bundle
 ```
 
-Prerequisites:
+Prerequisites: Rust (stable, pinned via `rust-toolchain.toml`), [bun](https://bun.sh), and on Linux the Tauri 2 system packages from `.github/workflows/ci.yml`:
 
-- Rust (stable; pinned via `rust-toolchain.toml`)
-- [bun](https://bun.sh)
-- Linux only, Tauri 2 system dependencies:
-  ```bash
-  sudo apt-get install -y \
-    libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-    libayatana-appindicator3-dev librsvg2-dev \
-    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev
-  ```
+```bash
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+  libayatana-appindicator3-dev librsvg2-dev \
+  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev
+```
 
 Cutting a release: see [RELEASING.md](RELEASING.md).
 
-## First launch
-
-A Welcome window walks through four steps: what Khapun does and its hotkeys, permissions (live status, with a button that opens the right system pane), options (launch at login, encrypt history, ignore password managers), and done. It shows once; the tray's "Welcome tour" brings it back.
-
-## Settings
-
-Tray > Settings… opens a window with four sections. Changes save as you make them.
-
-- **General:** launch at login, history size (100–2000 entries, default 500), keep history for (forever, 7, 30 or 90 days; favorites are never removed), default separator, clear history.
-- **Hotkeys:** record new shortcuts for History, Favorites and an optional "paste last entry". A shortcut taken by another app is refused and the old one stays.
-- **Security:** see below.
-- **Permissions:** the same status cards as the Welcome window.
-
 ## Security
 
-- **What is not recorded.** Copies marked as concealed or transient by password managers (macOS `org.nspasteboard.ConcealedType`/`TransientType`/`AutoGeneratedType`; Windows `ExcludeClipboardContentFromMonitorProcessing` and the clipboard-history opt-outs; Linux `x-kde-passwordManagerHint`, which KeePassXC sets), and copies made while an ignored app is in front (default list: 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, Enpass, Keychain Access, Passwords; an entry matches whole words of the app name, case-insensitively). Settings shows how many copies were blocked since launch. On Linux under Wayland, Khapun only sees which app is in front when that app runs through XWayland, so the ignore list can miss native Wayland apps; copies marked with `x-kde-passwordManagerHint` are skipped either way. Optionally, copies from ignored apps are kept as Secrets instead (the text goes straight to the keychain, never to the database).
-- **Encryption at rest** (on by default). Entry text and labels in `khapun.db` are encrypted with AES-256-GCM. The key is created on the Welcome window's Permissions step (or when the tour is finished) and kept in the OS keychain (account `history-key`, service `khapun`). Turning encryption off rewrites the history as plain text. If the keychain refuses to store the key, history is kept unencrypted and Settings shows encryption as off. If the key is lost or replaced while history is encrypted, History is locked rather than mixed with a new key; "Start a fresh history" deletes every entry, favorites included, and starts over with a new key.
-- **Not covered:** timestamps, the source app name, favorite order and a SHA-256 hash of each entry (used to spot re-copies; it lets someone confirm a guessed text) stay readable in the database; anyone who can unlock your OS account can read the keychain and therefore the history; text is plain in memory while Khapun runs.
-
-## Permissions
-
-Pasting works by synthesizing Cmd/Ctrl+V. On macOS this needs Accessibility permission; on Linux Wayland it needs a compositor that supports the RemoteDesktop portal. Without either, Khapun still copies the joined text to the clipboard and shows a toast ("Copied. Press Cmd+V to paste") instead of failing.
+- Copies marked concealed or transient by password managers, and copies made while an app on the ignore list (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, Enpass, Keychain Access, Passwords) is in front, are not recorded. Settings shows how many were blocked.
+- On Linux under Wayland, Khapun only sees the frontmost app through XWayland, so the ignore list can miss native Wayland apps; the `x-kde-passwordManagerHint` flag (set by KeePassXC) is still honored either way.
+- Encryption at rest (on by default): entry text and labels in `khapun.db` are AES-256-GCM, key in the OS keychain (service `khapun`, account `history-key`). Not covered: timestamps, source app name, favorite order, and a hash of each entry used to spot re-copies.
 
 ## Where data lives
 
 - History and favorites: a SQLite file in the app data dir, e.g. `~/Library/Application Support/dev.turman17.khapun/khapun.db` on macOS.
-- Secrets: the OS keychain (macOS Keychain, Windows Credential Manager, Secret Service on Linux) under the service name `khapun`, never in the SQLite file.
+- Secrets: the OS keychain (macOS Keychain, Windows Credential Manager, Secret Service on Linux) under the service `khapun`, never in the SQLite file.
 
 ## Development
 
 - `scripts/verify.sh` runs the full check: bun typecheck + tests, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`.
-- CI builds macOS, Windows and Ubuntu on every push and pull request.
-- `docs/specs/clipboard-manager.md` is the spec (what and acceptance criteria); `docs/plans/clipboard-manager.md` is the plan (tasks, file ownership).
+- `docs/specs/clipboard-manager.md` and `docs/specs/onboarding-settings-security.md` are the specs (what and acceptance criteria); `docs/plans/` holds the matching plans.
+- `docs/design/design-system.md` is the visual language (tokens, components) the UI follows.
 
 ## License
 
