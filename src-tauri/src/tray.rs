@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 
 use tauri::{
+    image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Manager, Wry,
@@ -18,7 +19,20 @@ const TRAY_ID: &str = "main";
 /// The "Pause capture" item, kept so `set_paused` from the UI can update it.
 struct PauseItem(CheckMenuItem<Wry>);
 
-/// Pause or resume capture and reflect it in the tray (tooltip, title, check).
+/// The normal tray icon and its dimmed "paused" variant.
+struct TrayIcons {
+    normal: Image<'static>,
+    paused: Image<'static>,
+}
+
+/// RGBA pixels with alpha halved: the same icon, visibly faded.
+fn dim(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|px| [px[0], px[1], px[2], px[3] / 2])
+        .collect()
+}
+
+/// Pause or resume capture and reflect it in the tray (icon, tooltip, title, check).
 pub fn set_paused(app: &AppHandle, paused: bool) {
     app.state::<AppState>()
         .flags
@@ -33,6 +47,10 @@ pub fn set_paused(app: &AppHandle, paused: bool) {
         } else {
             ("Khapun", None)
         };
+        if let Some(icons) = app.try_state::<TrayIcons>() {
+            let icon = if paused { &icons.paused } else { &icons.normal };
+            let _ = tray.set_icon(Some(icon.clone()));
+        }
         let _ = tray.set_tooltip(Some(tooltip));
         let _ = tray.set_title(title);
     }
@@ -78,6 +96,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .default_window_icon()
         .cloned()
         .expect("bundle.icon is set in tauri.conf.json");
+    let paused_icon = Image::new_owned(dim(icon.rgba()), icon.width(), icon.height());
+    app.manage(TrayIcons {
+        normal: icon.clone().to_owned(),
+        paused: paused_icon,
+    });
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
@@ -108,4 +131,17 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dim_halves_alpha_only() {
+        assert_eq!(
+            dim(&[10, 20, 30, 255, 1, 2, 3, 0]),
+            [10, 20, 30, 127, 1, 2, 3, 0]
+        );
+    }
 }

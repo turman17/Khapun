@@ -1,9 +1,9 @@
 //! Clipboard watcher: polls the system clipboard for text and reports each new
-//! copy once. The paste engine sets `suppress_next` before writing the
-//! clipboard so its own write is not recorded; the tray toggles `paused`.
+//! copy once. The paste engine marks its own write with [`WatcherFlags::expect_own_write`]
+//! so that text is not recorded; the tray toggles `paused`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -32,7 +32,24 @@ impl ClipboardSource for ArboardSource {
 #[derive(Debug, Default)]
 pub struct WatcherFlags {
     pub paused: AtomicBool,
-    pub suppress_next: AtomicBool,
+    /// Hash of the text the paste engine is about to write; the watcher skips
+    /// that one change and clears the marker.
+    own_write: Mutex<Option<String>>,
+}
+
+impl WatcherFlags {
+    /// Mark `text` as our own clipboard write so it is not recorded.
+    pub fn expect_own_write(&self, text: &str) {
+        *self.lock_own_write() = Some(content_hash(text));
+    }
+
+    pub fn clear_own_write(&self) {
+        *self.lock_own_write() = None;
+    }
+
+    fn lock_own_write(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.own_write.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub struct Watcher {
@@ -44,24 +61,43 @@ impl Watcher {
         Self { flags }
     }
 
+    /// Remember what is on the clipboard at launch so it is not recorded.
+    pub fn prime(&self, source: &mut dyn ClipboardSource, last_hash: &mut Option<String>) {
+        *last_hash = source.read_text().map(|text| content_hash(&text));
+    }
+
     /// Read the clipboard once and return its text if it changed since the
     /// last poll and should be recorded. The hash is updated even when the
-    /// change is dropped (paused, suppressed, blank), so it is never reported
+    /// change is dropped (paused, own write, blank), so it is never reported
     /// later.
     pub fn poll_once(
         &mut self,
         source: &mut dyn ClipboardSource,
         last_hash: &mut Option<String>,
     ) -> Option<String> {
-        let text = source.read_text()?;
+        let Some(text) = source.read_text() else {
+            // Non-text copy: the next text copy counts as new, even if it
+            // matches the last one, so it is bumped to the top.
+            *last_hash = None;
+            return None;
+        };
         let hash = content_hash(&text);
+        let mut own_write = self.flags.lock_own_write();
         if last_hash.as_deref() == Some(hash.as_str()) {
+            // Pasting the text already on the clipboard changes nothing;
+            // drop the marker so it cannot swallow a later copy.
+            if own_write.as_deref() == Some(hash.as_str()) {
+                *own_write = None;
+            }
             return None;
         }
         *last_hash = Some(hash);
-        if self.flags.suppress_next.swap(false, Ordering::SeqCst) {
+        // Any change consumes the marker: either it was our write, or the
+        // user copied something else and the marker is stale.
+        if own_write.take() == *last_hash {
             return None;
         }
+        drop(own_write);
         if self.flags.paused.load(Ordering::SeqCst) || text.trim().is_empty() {
             return None;
         }
@@ -78,11 +114,16 @@ pub fn spawn(flags: Arc<WatcherFlags>, on_new: impl Fn(String) + Send + 'static)
             let mut watcher = Watcher::new(flags);
             let mut source: Option<ArboardSource> = None;
             let mut last_hash = None;
+            let mut primed = false;
             loop {
                 // The clipboard can be briefly unavailable (e.g. no display
                 // yet on Linux); retry on the next tick.
                 if source.is_none() {
                     source = ArboardSource::new().ok();
+                }
+                if let (false, Some(src)) = (primed, source.as_mut()) {
+                    watcher.prime(src, &mut last_hash);
+                    primed = true;
                 }
                 if let Some(src) = source.as_mut() {
                     if let Some(text) = watcher.poll_once(src, &mut last_hash) {
@@ -157,25 +198,73 @@ mod tests {
     }
 
     #[test]
-    fn suppress_next_skips_exactly_one_change() {
+    fn own_write_skips_exactly_that_change() {
         let (flags, mut w, mut src, mut last) = setup();
         src.copy("before");
         w.poll_once(&mut src, &mut last);
 
-        flags.suppress_next.store(true, Ordering::SeqCst);
-        // No change yet: the flag stays armed.
+        flags.expect_own_write("pasted");
+        // No change yet: the marker stays armed.
         assert_eq!(w.poll_once(&mut src, &mut last), None);
-        assert!(flags.suppress_next.load(Ordering::SeqCst));
-
         src.copy("pasted");
         assert_eq!(w.poll_once(&mut src, &mut last), None);
-        assert!(!flags.suppress_next.load(Ordering::SeqCst));
 
         src.copy("user copy");
         assert_eq!(
             w.poll_once(&mut src, &mut last).as_deref(),
             Some("user copy")
         );
+    }
+
+    #[test]
+    fn pasting_the_current_clipboard_text_does_not_swallow_the_next_copy() {
+        let (flags, mut w, mut src, mut last) = setup();
+        src.copy("foo");
+        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("foo"));
+
+        flags.expect_own_write("foo");
+        src.copy("foo");
+        assert_eq!(w.poll_once(&mut src, &mut last), None);
+
+        src.copy("bar");
+        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("bar"));
+    }
+
+    #[test]
+    fn stale_own_write_marker_is_dropped_on_any_change() {
+        let (flags, mut w, mut src, mut last) = setup();
+        flags.expect_own_write("never written");
+        src.copy("user copy");
+        assert_eq!(
+            w.poll_once(&mut src, &mut last).as_deref(),
+            Some("user copy")
+        );
+        src.copy("never written");
+        assert_eq!(
+            w.poll_once(&mut src, &mut last).as_deref(),
+            Some("never written")
+        );
+    }
+
+    #[test]
+    fn text_present_at_launch_is_not_recorded() {
+        let (_, mut w, mut src, mut last) = setup();
+        src.copy("copied before launch");
+        w.prime(&mut src, &mut last);
+        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        src.copy("new");
+        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn same_text_after_a_non_text_copy_is_reported_again() {
+        let (_, mut w, mut src, mut last) = setup();
+        src.copy("a");
+        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("a"));
+        src.0 = None; // e.g. an image
+        assert_eq!(w.poll_once(&mut src, &mut last), None);
+        src.copy("a");
+        assert_eq!(w.poll_once(&mut src, &mut last).as_deref(), Some("a"));
     }
 
     #[test]

@@ -59,7 +59,15 @@ impl Keystrokes for EnigoKeystrokes {
         enigo
             .key(modifier, Direction::Press)
             .map_err(|_| PasteError::Keystrokes)?;
-        let paste = enigo.key(Key::Unicode('v'), Direction::Click);
+        // A virtual key code, so non-Latin layouts still send V and not
+        // whatever key types "v" in the active layout.
+        #[cfg(target_os = "macos")]
+        let v = Key::Other(9); // kVK_ANSI_V
+        #[cfg(target_os = "windows")]
+        let v = Key::Other(0x56); // VK_V
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let v = Key::Unicode('v');
+        let paste = enigo.key(v, Direction::Click);
         let release = enigo.key(modifier, Direction::Release);
         paste.map_err(|_| PasteError::Keystrokes)?;
         release.map_err(|_| PasteError::Keystrokes)
@@ -76,9 +84,10 @@ pub fn can_synthesize() -> bool {
         // SAFETY: AXIsProcessTrusted has no arguments and returns a boolean.
         unsafe { AXIsProcessTrusted() }
     }
+    // On Wayland, keys injected via XWayland never reach native apps.
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("WAYLAND_DISPLAY").is_none() || std::env::var_os("DISPLAY").is_some()
+        std::env::var_os("WAYLAND_DISPLAY").is_none()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -108,8 +117,11 @@ fn paste_with_capability(
     }
     before_keys();
     thread::sleep(Duration::from_millis(120));
-    keys.paste_shortcut()?;
-    Ok(PasteOutcome::Pasted)
+    // The text is already on the clipboard, so the user can still paste it.
+    match keys.paste_shortcut() {
+        Ok(()) => Ok(PasteOutcome::Pasted),
+        Err(_) => Ok(PasteOutcome::CopiedOnly),
+    }
 }
 
 pub fn open_accessibility_settings() {
@@ -176,6 +188,33 @@ mod tests {
         assert_eq!(keys.0, 1);
         assert!(before_keys_called.get());
         assert_eq!(outcome, PasteOutcome::Pasted);
+    }
+
+    struct FailingKeystrokes;
+
+    impl Keystrokes for FailingKeystrokes {
+        fn paste_shortcut(&mut self) -> Result<(), PasteError> {
+            Err(PasteError::Keystrokes)
+        }
+    }
+
+    #[test]
+    fn keystroke_failure_after_clipboard_write_is_copied_only() {
+        let mut clipboard = FakeClipboard::default();
+        let before_keys_called = Cell::new(false);
+
+        let outcome = paste_with_capability(
+            "hello",
+            &mut clipboard,
+            &mut FailingKeystrokes,
+            || before_keys_called.set(true),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(clipboard.0.as_deref(), Some("hello"));
+        assert!(before_keys_called.get());
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
     }
 
     #[test]

@@ -13,6 +13,8 @@ const api = await loadApi();
 /** Rows hidden while their undo toast runs; the backend call happens on expiry. */
 const pendingRemoval = new Set<number>();
 let editing = false;
+/** Whether the last load had a search filter; reordering needs none. */
+let filtering = false;
 
 const view = mountList({
   api,
@@ -20,6 +22,7 @@ const view = mountList({
   emptyText: "No favorites yet. Star an entry in History.",
   // Search runs here, not in Rust, so labels match too and secret content never does.
   load: async (filter) => {
+    filtering = filter.trim() !== "";
     const entries = await api.listEntries({ filter: "", favoritesOnly: true });
     return entries.filter((e) => !pendingRemoval.has(e.id) && matchesFavorite(e, filter));
   },
@@ -40,12 +43,14 @@ const view = mountList({
       call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"),
     );
     lock.classList.toggle("on", entry.isSecret);
-    const up = iconButton("up", "Move up", () => call(api.moveEntry(entry.id, "up"), "Could not move"));
-    up.disabled = index === 0;
-    const down = iconButton("down", "Move down", () => call(api.moveEntry(entry.id, "down"), "Could not move"));
-    down.disabled = index === count - 1;
+    // Hidden rows would make a move jump past them, so reorder only unfiltered.
+    const moveTitle = (title: string): string => (filtering ? "Clear search to reorder" : title);
+    const up = iconButton("up", moveTitle("Move up"), () => call(api.moveEntry(entry.id, "up"), "Could not move"));
+    up.disabled = filtering || index === 0;
+    const down = iconButton("down", moveTitle("Move down"), () => call(api.moveEntry(entry.id, "down"), "Could not move"));
+    down.disabled = filtering || index === count - 1;
     const unstar = iconButton("star", "Remove from Favorites", () =>
-      removeLater(entry.id, "Removed from Favorites", () => api.toggleFavorite(entry.id)),
+      removeLater(entry.id, "Removed from Favorites", () => unstarIfFavorite(entry.id)),
     );
     unstar.classList.add("on");
     actions.append(
@@ -62,6 +67,12 @@ const view = mountList({
 
 function call(action: Promise<unknown>, what: string): void {
   action.then(() => view.refresh()).catch((e: unknown) => reportError(what, e));
+}
+
+/** Unstar on undo expiry only if still starred (it may have been re-starred meanwhile). */
+async function unstarIfFavorite(id: number): Promise<void> {
+  const favorites = await api.listEntries({ filter: "", favoritesOnly: true });
+  if (favorites.some((e) => e.id === id)) await api.toggleFavorite(id);
 }
 
 function removeLater(id: number, message: string, commit: () => Promise<unknown>): void {
@@ -119,11 +130,19 @@ function editLabel(entry: Entry, labelEl: HTMLElement): void {
   input.addEventListener("blur", () => finish(true));
 }
 
+/** Conceals the secret currently shown, if any. */
+let concealRevealed: (() => void) | null = null;
+window.addEventListener("blur", () => concealRevealed?.());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) concealRevealed?.();
+});
+
 /** Shows the secret only while the button is held; the text is dropped on release. */
 function revealButton(id: number, textEl: HTMLElement): HTMLButtonElement {
   let attempt = 0;
   let holding = false;
   const conceal = (): void => {
+    if (concealRevealed === conceal) concealRevealed = null;
     holding = false;
     attempt++;
     textEl.textContent = MASK;
@@ -134,6 +153,8 @@ function revealButton(id: number, textEl: HTMLElement): HTMLButtonElement {
     e.stopPropagation();
     button.setPointerCapture(e.pointerId);
     holding = true;
+    concealRevealed?.();
+    concealRevealed = conceal;
     const mine = ++attempt;
     api
       .revealSecret(id)
