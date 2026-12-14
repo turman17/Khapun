@@ -1,68 +1,77 @@
 // Favorites window: starred snippets with labels, manual order and secrets.
+import { svg } from "./icons";
 import type { Entry } from "./ipc";
-import { MASK, entryBody, iconButton, loadApi, matchesFavorite, mountList, preview, reportError } from "./list";
-import { showToast } from "./toast";
-
-const UNDO_MS = 5000;
+import { MASK, loadApi, matchesFavorite, mountList, reportError } from "./list";
 
 const root = document.getElementById("app");
 if (!root) throw new Error("#app missing");
 
 const api = await loadApi();
 
-/** Rows hidden while their undo toast runs; the backend call happens on expiry. */
-const pendingRemoval = new Set<number>();
 let editing = false;
 /** Whether the last load had a search filter; reordering needs none. */
 let filtering = false;
+/** The Label value in the Information panel of the highlighted entry. */
+let labelValue: { entry: Entry; el: HTMLElement } | null = null;
 
 const view = mountList({
   api,
   root,
   emptyText: "No favorites yet. Star an entry in History.",
+  heading: "Favorites",
+  onBack: () => void api.showHistory().catch((e: unknown) => reportError("Could not open History", e)),
   // Search runs here, not in Rust, so labels match too and secret content never does.
   load: async (filter) => {
     filtering = filter.trim() !== "";
     const entries = await api.listEntries({ filter: "", favoritesOnly: true });
-    return entries.filter((e) => !pendingRemoval.has(e.id) && matchesFavorite(e, filter));
+    return entries.filter((e) => matchesFavorite(e, filter));
   },
   busy: () => editing,
-  renderRow(entry, row, index, count) {
-    const { body, label, text } = entryBody(entry);
-    label.classList.toggle("placeholder", !entry.label);
-    if (!entry.label) label.textContent = "Add label";
-    label.addEventListener("click", (e) => {
-      e.stopPropagation();
-      editLabel(entry, label);
-    });
-
-    const actions = document.createElement("span");
-    actions.className = "actions";
-    if (entry.isSecret) actions.append(revealButton(entry.id, text));
-    const lock = iconButton("lock", entry.isSecret ? "Stop keeping as secret" : "Keep as secret", () =>
-      call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"),
-    );
-    lock.classList.toggle("on", entry.isSecret);
+  rowLabel: (entry) => entry.label,
+  actions(entry, index, count) {
     // Hidden rows would make a move jump past them, so reorder only unfiltered.
-    const moveTitle = (title: string): string => (filtering ? "Clear search to reorder" : title);
-    const up = iconButton("up", moveTitle("Move up"), () => call(api.moveEntry(entry.id, "up"), "Could not move"));
-    up.disabled = filtering || index === 0;
-    const down = iconButton("down", moveTitle("Move down"), () => call(api.moveEntry(entry.id, "down"), "Could not move"));
-    down.disabled = filtering || index === count - 1;
-    const unstar = iconButton("star", "Remove from Favorites", () =>
-      removeLater(entry.id, "Removed from Favorites", () => unstarIfFavorite(entry.id)),
-    );
-    unstar.classList.add("on");
-    actions.append(
-      iconButton("pencil", "Edit label", () => editLabel(entry, label)),
-      lock,
-      up,
-      down,
-      unstar,
-      iconButton("trash", "Delete", () => removeLater(entry.id, "Deleted", () => api.deleteEntry(entry.id))),
-    );
-    row.append(body, actions);
+    const moveLabel = (label: string): string => (filtering ? `${label} (clear filter first)` : label);
+    return [
+      { kind: "item", label: "Edit label", run: () => editLabel(entry) },
+      {
+        kind: "item",
+        label: entry.isSecret ? "Stop keeping as secret" : "Keep as secret",
+        run: () => call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"),
+      },
+      { kind: "item", label: moveLabel("Move up"), disabled: filtering || index <= 0, run: () => call(api.moveEntry(entry.id, "up"), "Could not move") },
+      {
+        kind: "item",
+        label: moveLabel("Move down"),
+        disabled: filtering || index >= count - 1,
+        run: () => call(api.moveEntry(entry.id, "down"), "Could not move"),
+      },
+      { kind: "item", label: "Remove from Favorites", run: () => view.removeLater(entry.id, "Removed from Favorites", () => unstarIfFavorite(entry.id)) },
+      { kind: "item", label: "Delete", danger: true, run: () => view.removeLater(entry.id, "Deleted", () => api.deleteEntry(entry.id)) },
+    ];
   },
+  infoRows(entry) {
+    const label = document.createElement("button");
+    label.type = "button";
+    label.className = entry.label ? "inline-edit" : "inline-edit placeholder";
+    label.textContent = entry.label ?? "Add label";
+    label.title = "Edit label";
+    label.addEventListener("click", () => editLabel(entry));
+    labelValue = { entry, el: label };
+
+    const secret = document.createElement("button");
+    secret.type = "button";
+    secret.className = "switch";
+    secret.setAttribute("role", "switch");
+    secret.setAttribute("aria-checked", String(entry.isSecret));
+    secret.setAttribute("aria-label", "Keep as secret");
+    secret.addEventListener("mousedown", (e) => e.preventDefault());
+    secret.addEventListener("click", () => call(api.setSecret(entry.id, !entry.isSecret), "Could not change secret"));
+    return [
+      { label: "Label", value: label },
+      { label: "Secret", value: secret },
+    ];
+  },
+  previewTools: (entry, text) => (entry.isSecret ? [revealButton(entry.id, text)] : []),
 });
 
 function call(action: Promise<unknown>, what: string): void {
@@ -75,31 +84,9 @@ async function unstarIfFavorite(id: number): Promise<void> {
   if (favorites.some((e) => e.id === id)) await api.toggleFavorite(id);
 }
 
-function removeLater(id: number, message: string, commit: () => Promise<unknown>): void {
-  pendingRemoval.add(id);
-  void view.refresh();
-  showToast(message, {
-    durationMs: UNDO_MS,
-    action: {
-      label: "Undo",
-      onClick: () => {
-        pendingRemoval.delete(id);
-        void view.refresh();
-      },
-    },
-    onExpire: () => {
-      commit()
-        .catch((e: unknown) => reportError("Could not remove", e))
-        .finally(() => {
-          pendingRemoval.delete(id);
-          void view.refresh();
-        });
-    },
-  });
-}
-
-function editLabel(entry: Entry, labelEl: HTMLElement): void {
-  if (editing) return;
+function editLabel(entry: Entry): void {
+  if (editing || labelValue?.entry.id !== entry.id) return;
+  const labelEl = labelValue.el;
   editing = true;
   const input = document.createElement("input");
   input.className = "label-input";
@@ -118,15 +105,16 @@ function editLabel(entry: Entry, labelEl: HTMLElement): void {
     if (save && value !== (entry.label ?? "")) {
       call(api.setLabel(entry.id, value === "" ? null : value), "Could not save label");
     } else {
+      input.replaceWith(labelEl);
       void view.refresh();
     }
+    document.querySelector<HTMLInputElement>(".filter")?.focus();
   };
   input.addEventListener("keydown", (e) => {
     e.stopPropagation();
     if (e.key === "Enter") finish(true);
     else if (e.key === "Escape") finish(false);
   });
-  input.addEventListener("click", (e) => e.stopPropagation());
   input.addEventListener("blur", () => finish(true));
 }
 
@@ -148,9 +136,14 @@ function revealButton(id: number, textEl: HTMLElement): HTMLButtonElement {
     textEl.textContent = MASK;
     textEl.classList.add("masked");
   };
-  const button = iconButton("eye", "Hold to reveal", () => {});
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "tool";
+  button.title = "Hold to reveal";
+  button.setAttribute("aria-label", "Hold to reveal");
+  button.innerHTML = `${svg("eye")}<span>Hold to reveal</span>`;
+  button.addEventListener("mousedown", (e) => e.preventDefault());
   button.addEventListener("pointerdown", (e) => {
-    e.stopPropagation();
     button.setPointerCapture(e.pointerId);
     holding = true;
     concealRevealed?.();
@@ -160,7 +153,7 @@ function revealButton(id: number, textEl: HTMLElement): HTMLButtonElement {
       .revealSecret(id)
       .then((secret) => {
         if (!holding || mine !== attempt) return;
-        textEl.textContent = preview(secret);
+        textEl.textContent = secret;
         textEl.classList.remove("masked");
       })
       .catch((err: unknown) => reportError("Could not reveal", err));

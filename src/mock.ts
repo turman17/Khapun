@@ -1,8 +1,8 @@
 // In-memory stand-in for the Rust core, used only by `bun run dev` in a plain
 // browser (no Tauri). `?n=12` sets the entry count (default 45); `?paste=copied`
 // makes paste report "copiedOnly". Not shared between the two pages.
-import type { Entry, Separator } from "./ipc";
-import type { Api } from "./list";
+import type { Entry } from "./ipc";
+import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
   "git status",
@@ -16,7 +16,7 @@ const SAMPLES = [
   "{\"id\": 42, \"ok\": true}",
 ];
 
-const JOINERS: Record<Separator, string> = { newline: "\n", blankLine: "\n\n", space: " ", none: "" };
+const SOURCES = ["Safari", "Terminal", "Visual Studio Code", null, "Slack"];
 
 export function mockApi(): Api {
   const params = new URLSearchParams(location.search);
@@ -25,10 +25,10 @@ export function mockApi(): Api {
   const secrets = new Map<number, string>();
   const listeners = new Set<() => void>();
 
-  // Newest first: entry 1 has the highest id.
+  // Newest first: entry 1 has the highest id. Gaps grow so the list spans several days.
   let entries: Entry[] = Array.from({ length: count }, (_, i) => {
     const id = count - i;
-    const at = new Date(now - i * 60_000).toISOString();
+    const at = new Date(now - i * i * 6 * 60_000).toISOString();
     return {
       id,
       content: `${i + 1}: ${SAMPLES[i % SAMPLES.length] ?? ""}`,
@@ -38,7 +38,7 @@ export function mockApi(): Api {
       label: null,
       position: null,
       isSecret: false,
-      sourceApp: "Mock App",
+      sourceApp: SOURCES[i % SOURCES.length] ?? null,
     };
   });
   let nextPosition = 0;
@@ -121,7 +121,10 @@ export function mockApi(): Api {
       return Promise.resolve(secrets.get(id) ?? "");
     },
     pasteEntries(ids, separator) {
-      const text = ids.map((id) => secrets.get(id) ?? find(id).content).join(JOINERS[separator]);
+      const text = joinTexts(
+        ids.map((id) => secrets.get(id) ?? find(id).content),
+        separator,
+      );
       console.info("[mock] paste", ids, JSON.stringify(text));
       return Promise.resolve(params.get("paste") === "copied" ? "copiedOnly" : "pasted");
     },
@@ -135,6 +138,13 @@ export function mockApi(): Api {
     },
     hideWindow() {
       console.info("[mock] hide window");
+      return Promise.resolve();
+    },
+    showHistory() {
+      location.href = "/index.html";
+      return Promise.resolve();
+    },
+    persistSize() {
       return Promise.resolve();
     },
     onFocusChanged(handler) {

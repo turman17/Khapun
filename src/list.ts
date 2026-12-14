@@ -1,13 +1,17 @@
 /// <reference types="vite/client" />
-// Shared list view for the History and Favorites windows: search box, numbered
-// rows with selection badges, keyboard/mouse multi-select and the paste footer.
+// Shared two-pane shell for the History and Favorites windows: filter bar,
+// day-grouped numbered list on the left, preview + Information on the right,
+// footer with the separator, "Paste N" and the Actions menu.
 // Pure helpers at the top (unit tested); DOM code below stays thin.
 
 import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
+import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { svg } from "./icons";
 import * as ipc from "./ipc";
 import { SEPARATORS, type Entry, type Separator } from "./ipc";
+import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
 import { showToast } from "./toast";
 
@@ -33,12 +37,64 @@ export function parseSeparator(value: string | null): Separator {
   return SEPARATORS.find((s) => s === value) ?? "newline";
 }
 
+const JOINERS: Record<Separator, string> = { newline: "\n", blankLine: "\n\n", space: " ", none: "" };
+
+/** The text a paste of `texts` produces, mirroring the Rust join. */
+export function joinTexts(texts: readonly string[], separator: Separator): string {
+  return texts.join(JOINERS[separator]);
+}
+
 /** Favorites search: label always, content only for non-secret entries. */
 export function matchesFavorite(entry: Entry, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (q === "") return true;
   if (entry.label?.toLowerCase().includes(q)) return true;
   return !entry.isSecret && entry.content.toLowerCase().includes(q);
+}
+
+/** Counts for the Information panel: characters are code points, words are runs of non-space. */
+export function textStats(text: string): { characters: number; words: number } {
+  return { characters: [...text].length, words: text.match(/\S+/g)?.length ?? 0 };
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAY_MS = 86_400_000;
+
+/** "Today", "Yesterday", a weekday within the last week, else "3 Dec" (or "3 Dec 2025" in another year). */
+export function dayLabel(date: Date, now: Date): string {
+  const startOf = (d: Date): number => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  // Rounded: a DST change makes a calendar day 23 or 25 hours long.
+  const days = Math.round((startOf(now) - startOf(date)) / DAY_MS);
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days > 1 && days < 7) return WEEKDAYS[date.getDay()] ?? "";
+  const dayMonth = `${date.getDate()} ${MONTHS[date.getMonth()] ?? ""}`;
+  return date.getFullYear() === now.getFullYear() ? dayMonth : `${dayMonth} ${date.getFullYear()}`;
+}
+
+/** "Today at 15:55:23". */
+export function copiedLabel(iso: string, now: Date): string {
+  const d = new Date(iso);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${dayLabel(d, now)} at ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+export interface Group {
+  title: string;
+  entries: Entry[];
+}
+
+/** Consecutive entries (newest first) grouped under their last-used day; order is kept. */
+export function groupByDay(entries: readonly Entry[], now: Date): Group[] {
+  const groups: Group[] = [];
+  for (const entry of entries) {
+    const title = dayLabel(new Date(entry.lastUsedAt), now);
+    const last = groups.at(-1);
+    if (last?.title === title) last.entries.push(entry);
+    else groups.push({ title, entries: [entry] });
+  }
+  return groups;
 }
 
 // ---- backend: Tauri, or the in-memory mock in a plain browser dev session ----
@@ -55,11 +111,16 @@ export interface Api {
   onHistoryChanged: typeof ipc.onHistoryChanged;
   openAccessibilitySettings(): Promise<void>;
   hideWindow(): Promise<void>;
+  /** Favorites' back button: bring up History, hide this window. */
+  showHistory(): Promise<void>;
   onFocusChanged(handler: (focused: boolean) => void): Promise<UnlistenFn>;
+  /** Restore the last window size and save it on every resize. */
+  persistSize(): Promise<void>;
 }
 
 function tauriApi(): Api {
-  const win = getCurrentWindow();
+  const win = getCurrentWebviewWindow();
+  const sizeKey = `khapun.size.${win.label}`;
   return {
     listEntries: ipc.listEntries,
     toggleFavorite: ipc.toggleFavorite,
@@ -72,8 +133,35 @@ function tauriApi(): Api {
     onHistoryChanged: ipc.onHistoryChanged,
     openAccessibilitySettings: () => invoke("open_accessibility_settings"),
     hideWindow: () => win.hide(),
+    async showHistory() {
+      const history = await WebviewWindow.getByLabel("history");
+      await history?.show();
+      await history?.setFocus();
+      await win.hide();
+    },
     onFocusChanged: (handler) => win.onFocusChanged(({ payload }) => handler(payload)),
+    async persistSize() {
+      const saved = parseSize(localStorage.getItem(sizeKey));
+      if (saved) await win.setSize(new LogicalSize(saved.width, saved.height));
+      await win.onResized(({ payload }) => {
+        void win.scaleFactor().then((scale) => {
+          const { width, height } = payload.toLogical(scale);
+          localStorage.setItem(sizeKey, JSON.stringify({ width: Math.round(width), height: Math.round(height) }));
+        });
+      });
+    },
   };
+}
+
+function parseSize(raw: string | null): { width: number; height: number } | null {
+  try {
+    const v: unknown = JSON.parse(raw ?? "null");
+    if (typeof v !== "object" || v === null) return null;
+    const { width, height } = v as Record<string, unknown>;
+    return typeof width === "number" && typeof height === "number" ? { width, height } : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function loadApi(): Promise<Api> {
@@ -87,50 +175,14 @@ export async function loadApi(): Promise<Api> {
 
 // ---- DOM ----
 
-const ICONS = {
-  star: '<path d="M8 1.5l1.9 4 4.4.5-3.3 3 .9 4.3L8 11.1l-3.9 2.2.9-4.3-3.3-3 4.4-.5z"/>',
-  pencil: '<path d="M11 2.5l2.5 2.5L6 12.5 3 13l.5-3z"/>',
-  eye: '<path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>',
-  lock: '<rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2"/>',
-  up: '<path d="M8 13V3M4 7l4-4 4 4"/>',
-  down: '<path d="M8 3v10M4 9l4 4 4-4"/>',
-  trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9"/>',
-} as const;
-
-export type IconName = keyof typeof ICONS;
-
-/** A row button; its click never toggles the row's selection. */
-export function iconButton(icon: IconName, title: string, onClick: () => void): HTMLButtonElement {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = `icon icon-${icon}`;
-  button.title = title;
-  button.setAttribute("aria-label", title);
-  button.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[icon]}</svg>`;
-  button.addEventListener("click", (e) => {
-    e.stopPropagation();
-    onClick();
-  });
-  return button;
-}
-
-/** Label (if any) and the masked or previewed content. */
-export function entryBody(entry: Entry): { body: HTMLElement; label: HTMLElement; text: HTMLElement } {
-  const body = document.createElement("span");
-  body.className = "body";
-  const label = document.createElement("span");
-  label.className = "label";
-  label.textContent = entry.label ?? "";
-  const text = document.createElement("span");
-  text.className = entry.isSecret ? "text masked" : "text";
-  text.textContent = entry.isSecret ? MASK : preview(entry.content);
-  body.append(label, text);
-  return { body, label, text };
-}
-
 export function reportError(what: string, error: unknown): void {
   console.error(what, error);
   showToast(`${what}: ${String(error)}`);
+}
+
+export interface InfoRow {
+  label: string;
+  value: string | Node;
 }
 
 export interface ListConfig {
@@ -138,14 +190,26 @@ export interface ListConfig {
   root: HTMLElement;
   emptyText: string;
   load(filter: string): Promise<Entry[]>;
-  /** Fills a row after the number and badge (body, action buttons). */
-  renderRow(entry: Entry, row: HTMLElement, index: number, count: number): void;
+  /** One list heading per day, or this single heading (Favorites keep a manual order). */
+  heading?: string;
+  /** Shows the back chevron. */
+  onBack?(): void;
+  /** Row text: favorites put their label first. */
+  rowLabel?(entry: Entry): string | null;
+  /** Window-specific actions on the highlighted entry, shown above the shared ones. */
+  actions(entry: Entry, index: number, count: number): MenuItem[];
+  /** Extra Information rows for the highlighted entry. */
+  infoRows?(entry: Entry): InfoRow[];
+  /** Controls next to the preview heading (e.g. hold-to-reveal for secrets). */
+  previewTools?(entry: Entry, text: HTMLElement): Node[];
   /** While true (e.g. an inline editor is open) refreshes are skipped; call refresh() after. */
   busy?(): boolean;
 }
 
 export interface ListView {
   refresh(): Promise<void>;
+  /** Hides the entry now and commits after the undo toast expires. */
+  removeLater(id: number, message: string, commit: () => Promise<unknown>): void;
 }
 
 const SEPARATOR_KEY = "khapun.separator";
@@ -155,6 +219,8 @@ const SEPARATOR_LABELS: Record<Separator, string> = {
   space: "Space",
   none: "Nothing",
 };
+const UNDO_MS = 5000;
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 
 const realClock: Clock = {
   now: () => Date.now(),
@@ -162,60 +228,99 @@ const realClock: Clock = {
   clearTimeout: (handle) => window.clearTimeout(handle as number),
 };
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, html?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   node.className = className;
+  if (html !== undefined) node.innerHTML = html;
   return node;
+}
+
+function button(className: string, html: string): HTMLButtonElement {
+  const b = el("button", className, html);
+  b.type = "button";
+  return b;
 }
 
 export function mountList(cfg: ListConfig): ListView {
   const { api, root } = cfg;
 
-  const header = el("header", "search");
-  const search = el("input", "search-input");
+  // Top bar: back, filter, pending-number chip, type filter placeholder.
+  const header = el("header", "topbar");
+  header.dataset.tauriDragRegion = "";
+  const back = button("back", svg("back"));
+  back.title = "Back to History";
+  back.setAttribute("aria-label", "Back to History");
+  back.hidden = !cfg.onBack;
+  const search = el("input", "filter");
   search.type = "search";
-  search.placeholder = "Search";
+  search.placeholder = "Type to filter entries...";
   search.spellcheck = false;
   search.autocomplete = "off";
   const chip = el("span", "chip");
   chip.hidden = true;
-  header.append(search, chip);
+  const types = button("types", `${svg("list")}<span>All Types</span>${svg("chevronDown")}`);
+  types.disabled = true;
+  types.title = "Only text is captured for now";
+  header.append(back, search, chip, types);
 
+  // Body: list | detail.
+  const body = el("div", "panes");
+  const listPane = el("div", "list-pane");
   const list = el("ul", "list");
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-multiselectable", "true");
   const empty = el("p", "empty");
+  listPane.append(list, empty);
 
+  const detail = el("section", "detail");
+  const previewHead = el("div", "preview-head");
+  const previewText = el("pre", "preview");
+  const info = el("div", "info");
+  detail.append(previewHead, previewText, info);
+  body.append(listPane, detail);
+
+  // Footer: separator indicator | Paste N, Actions.
   const footer = el("footer", "footer");
-  const pasteButton = el("button", "primary");
-  pasteButton.type = "button";
-  const separator = el("select", "separator");
-  separator.title = "Separator between pasted entries";
-  for (const s of SEPARATORS) separator.add(new Option(SEPARATOR_LABELS[s], s));
-  separator.value = parseSeparator(localStorage.getItem(SEPARATOR_KEY));
-  separator.addEventListener("change", () => localStorage.setItem(SEPARATOR_KEY, separator.value));
-  const selectAll = el("button", "");
-  selectAll.type = "button";
-  selectAll.textContent = "Select all";
-  const clear = el("button", "");
-  clear.type = "button";
-  clear.textContent = "Clear";
-  const spacer = el("span", "spacer");
-  footer.append(selectAll, clear, spacer, separator, pasteButton);
+  const separatorButton = button("separator-indicator", "");
+  separatorButton.title = "Separator between pasted entries (click to change)";
+  const pill = el("div", "pill");
+  const pasteButton = button("pill-button primary", "");
+  const kbd = IS_MAC ? "<kbd>⌘</kbd><kbd>K</kbd>" : "<kbd>Ctrl</kbd><kbd>K</kbd>";
+  const actionsButton = button("pill-button", `<span>Actions</span>${kbd}`);
+  actionsButton.setAttribute("aria-haspopup", "menu");
+  pill.append(pasteButton, el("span", "pill-divider"), actionsButton);
+  const menu = createMenu(() => actionsButton.setAttribute("aria-expanded", "false"));
+  footer.append(separatorButton, el("span", "spacer"), pill, menu.element);
 
-  root.replaceChildren(header, list, empty, footer);
+  root.replaceChildren(header, body, footer);
 
+  let entries: Entry[] = [];
+  let byId = new Map<number, Entry>();
   let rows = new Map<number, HTMLElement>();
   let lastHighlighted: number | null = null;
+  let renderVersion = 0;
+  let detailKey = "";
+  const pendingRemoval = new Set<number>();
+  let separator = parseSeparator(localStorage.getItem(SEPARATOR_KEY));
   const selection = new Selection(realClock, paint);
+
+  function setSeparator(s: Separator): void {
+    separator = s;
+    localStorage.setItem(SEPARATOR_KEY, s);
+    separatorButton.innerHTML = `${svg("separator")}<span>${SEPARATOR_LABELS[s]}</span>`;
+    paint(selection.state());
+  }
 
   function paint(state: SelectionState): void {
     for (const [id, row] of rows) {
       const order = selection.selectionBadge(id);
       row.classList.toggle("selected", order !== null);
       row.setAttribute("aria-selected", String(order !== null));
-      const badge = row.querySelector<HTMLElement>(".badge");
-      if (badge) badge.textContent = order === null ? "" : circled(order);
+      const num = row.querySelector<HTMLElement>(".num");
+      if (num) {
+        num.textContent = order === null ? String(selection.displayNumber(id) ?? "") : circled(order);
+        num.classList.toggle("badge", order !== null);
+      }
       row.classList.toggle("highlighted", id === state.highlighted);
     }
     if (state.highlighted !== lastHighlighted && state.highlighted !== null) {
@@ -225,28 +330,110 @@ export function mountList(cfg: ListConfig): ListView {
     chip.hidden = state.pendingDigits === "";
     chip.textContent = `#${state.pendingDigits === "0" ? "10" : state.pendingDigits}`;
     const n = state.selected.length;
-    pasteButton.textContent = n > 0 ? `Paste ${n}` : "Paste";
+    pasteButton.innerHTML = `<span>${n > 0 ? `Paste ${n}` : "Paste"}</span><kbd>${svg("enter")}</kbd>`;
     pasteButton.disabled = state.visibleIds.length === 0;
+    paintDetail(state);
   }
 
-  function render(entries: Entry[]): void {
+  function infoRow(row: InfoRow): HTMLElement {
+    const line = el("div", "info-row");
+    const label = el("span", "info-label");
+    label.textContent = row.label;
+    const value = el("span", "info-value");
+    value.append(row.value);
+    line.append(label, value);
+    return line;
+  }
+
+  function paintDetail(state: SelectionState): void {
+    const multi = state.selected.length > 1;
+    const ids = multi ? state.selected : state.highlighted === null ? [] : [state.highlighted];
+    const key = `${renderVersion}|${ids.join(",")}|${separator}`;
+    if (key === detailKey || cfg.busy?.()) return;
+    detailKey = key;
+
+    const picked = ids.map((id) => byId.get(id)).filter((e): e is Entry => e !== undefined);
+    const first = picked[0];
+    detail.hidden = first === undefined;
+    if (first === undefined) return;
+
+    const now = new Date();
+    const heading = el("h2", "section-title");
+    const rowsOut: InfoRow[] = [];
+    if (multi) {
+      const text = joinTexts(
+        picked.map((e) => (e.isSecret ? MASK : e.content)),
+        separator,
+      );
+      heading.textContent = `${picked.length} entries, pasted in this order`;
+      previewHead.replaceChildren(heading);
+      previewText.textContent = text;
+      rowsOut.push({ label: "Entries", value: String(picked.length) });
+      rowsOut.push({ label: "Separator", value: SEPARATOR_LABELS[separator] });
+      if (!picked.some((e) => e.isSecret)) {
+        const stats = textStats(text);
+        rowsOut.push({ label: "Characters", value: String(stats.characters) });
+        rowsOut.push({ label: "Words", value: String(stats.words) });
+      }
+    } else {
+      heading.textContent = first.label ?? "Preview";
+      previewHead.replaceChildren(heading, ...(cfg.previewTools?.(first, previewText) ?? []));
+      previewText.textContent = first.isSecret ? MASK : first.content;
+      if (first.sourceApp) rowsOut.push({ label: "Source", value: first.sourceApp });
+      rowsOut.push({ label: "Type", value: first.isSecret ? "Secret text" : "Text" });
+      if (!first.isSecret) {
+        const stats = textStats(first.content);
+        rowsOut.push({ label: "Characters", value: String(stats.characters) });
+        rowsOut.push({ label: "Words", value: String(stats.words) });
+      }
+      rowsOut.push({ label: "Copied", value: copiedLabel(first.lastUsedAt, now) });
+      rowsOut.push(...(cfg.infoRows?.(first) ?? []));
+    }
+    previewText.classList.toggle("masked", !multi && first.isSecret);
+    previewText.scrollTop = 0;
+    const title = el("h2", "section-title");
+    title.textContent = "Information";
+    info.replaceChildren(title, ...rowsOut.map(infoRow));
+  }
+
+  function rowElement(entry: Entry, index: number): HTMLElement {
+    const row = el("li", "row");
+    row.dataset.id = String(entry.id);
+    row.setAttribute("role", "option");
+    const icon = entry.isSecret ? "lock" : entry.isFavorite && !cfg.heading ? "star" : "doc";
+    const glyph = el("span", `glyph glyph-${icon}`, svg(icon));
+    const text = el("span", "row-text");
+    const label = cfg.rowLabel?.(entry);
+    if (label) text.append(Object.assign(el("span", "row-label"), { textContent: label }));
+    const content = el("span", entry.isSecret ? "row-content masked" : "row-content");
+    content.textContent = entry.isSecret ? MASK : preview(entry.content);
+    text.append(content);
+    const num = el("span", "num");
+    num.textContent = String(index + 1);
+    row.append(glyph, text, num);
+    rows.set(entry.id, row);
+    return row;
+  }
+
+  function render(loaded: Entry[]): void {
+    entries = loaded;
+    byId = new Map(loaded.map((e) => [e.id, e]));
     rows = new Map();
-    const items = entries.map((entry, index) => {
-      const row = el("li", "row");
-      row.dataset.id = String(entry.id);
-      row.setAttribute("role", "option");
-      const num = el("span", "num");
-      num.textContent = String(index + 1);
-      const badge = el("span", "badge");
-      row.append(num, badge);
-      cfg.renderRow(entry, row, index, entries.length);
-      rows.set(entry.id, row);
-      return row;
-    });
+    renderVersion++;
+    const groups = cfg.heading ? [{ title: cfg.heading, entries: loaded }] : groupByDay(loaded, new Date());
+    let index = 0;
+    const items: HTMLElement[] = [];
+    for (const group of groups) {
+      if (group.entries.length === 0) continue;
+      const head = el("li", "group");
+      head.setAttribute("role", "presentation");
+      head.textContent = group.title;
+      items.push(head, ...group.entries.map((e) => rowElement(e, index++)));
+    }
     list.replaceChildren(...items);
-    empty.textContent = entries.length === 0 ? (search.value.trim() ? "No matches" : cfg.emptyText) : "";
-    empty.hidden = entries.length > 0;
-    selection.setVisible(entries.map((e) => e.id));
+    empty.textContent = loaded.length === 0 ? (search.value.trim() ? "No matches" : cfg.emptyText) : "";
+    empty.hidden = loaded.length > 0;
+    selection.setVisible(loaded.map((e) => e.id));
   }
 
   let seq = 0;
@@ -254,11 +441,34 @@ export function mountList(cfg: ListConfig): ListView {
     if (cfg.busy?.()) return;
     const mine = ++seq;
     try {
-      const entries = await cfg.load(search.value);
-      if (mine === seq && !cfg.busy?.()) render(entries);
+      const loaded = (await cfg.load(search.value)).filter((e) => !pendingRemoval.has(e.id));
+      if (mine === seq && !cfg.busy?.()) render(loaded);
     } catch (error) {
       if (mine === seq) reportError("Could not load entries", error);
     }
+  }
+
+  function removeLater(id: number, message: string, commit: () => Promise<unknown>): void {
+    pendingRemoval.add(id);
+    void refresh();
+    showToast(message, {
+      durationMs: UNDO_MS,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          pendingRemoval.delete(id);
+          void refresh();
+        },
+      },
+      onExpire: () => {
+        commit()
+          .catch((e: unknown) => reportError("Could not remove", e))
+          .finally(() => {
+            pendingRemoval.delete(id);
+            void refresh();
+          });
+      },
+    });
   }
 
   async function paste(): Promise<void> {
@@ -270,7 +480,7 @@ export function mountList(cfg: ListConfig): ListView {
     const ids = state.selected.length > 0 ? selection.orderedSelectedIds() : state.highlighted === null ? [] : [state.highlighted];
     if (ids.length === 0) return;
     try {
-      const outcome = await api.pasteEntries(ids, parseSeparator(separator.value));
+      const outcome = await api.pasteEntries(ids, separator);
       selection.clear();
       if (outcome === "copiedOnly") {
         showToast("Copied. Press Cmd+V / Ctrl+V to paste", {
@@ -286,29 +496,71 @@ export function mountList(cfg: ListConfig): ListView {
     }
   }
 
-  // Keep keyboard focus in the search box when clicking rows and buttons.
+  function openMenu(): void {
+    const state = selection.state();
+    const highlighted = state.highlighted === null ? undefined : byId.get(state.highlighted);
+    const items: MenuItem[] = [];
+    if (highlighted) {
+      items.push(...cfg.actions(highlighted, entries.indexOf(highlighted), entries.length), { kind: "divider" });
+    }
+    items.push(
+      { kind: "item", label: "Select all", run: () => selection.selectAll(), disabled: entries.length === 0 },
+      { kind: "item", label: "Clear selection", run: () => selection.clear(), disabled: state.selected.length === 0 },
+      { kind: "divider" },
+      { kind: "heading", label: "Separator" },
+      ...SEPARATORS.map(
+        (s): MenuItem => ({ kind: "item", label: SEPARATOR_LABELS[s], checked: s === separator, run: () => setSeparator(s) }),
+      ),
+    );
+    menu.open(items);
+    actionsButton.setAttribute("aria-expanded", "true");
+  }
+
+  const toggleMenu = (): void => (menu.isOpen() ? menu.close() : openMenu());
+
+  // Keep keyboard focus in the filter box when clicking rows and buttons.
   const keepFocus = (e: MouseEvent): void => {
-    if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement)) e.preventDefault();
+    if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
   };
   list.addEventListener("mousedown", keepFocus);
   footer.addEventListener("mousedown", keepFocus);
+  header.addEventListener("mousedown", (e) => {
+    if (e.target instanceof Element && e.target.closest("button")) e.preventDefault();
+  });
 
   list.addEventListener("click", (e) => {
-    if (!(e.target instanceof Element) || e.target.closest("button, input")) return;
+    if (!(e.target instanceof Element)) return;
     const id = Number(e.target.closest<HTMLElement>(".row")?.dataset.id);
     if (!Number.isFinite(id)) return;
     if (e.shiftKey) selection.shiftClick(id);
     else selection.click(id);
   });
   pasteButton.addEventListener("click", () => void paste());
-  selectAll.addEventListener("click", () => selection.selectAll());
-  clear.addEventListener("click", () => selection.clear());
+  actionsButton.addEventListener("click", toggleMenu);
+  separatorButton.addEventListener("click", () => {
+    setSeparator(SEPARATORS[(SEPARATORS.indexOf(separator) + 1) % SEPARATORS.length] ?? "newline");
+  });
+  back.addEventListener("click", () => cfg.onBack?.());
   search.addEventListener("input", () => void refresh());
+  document.addEventListener("mousedown", (e) => {
+    if (menu.isOpen() && e.target instanceof Node && !menu.element.contains(e.target) && !actionsButton.contains(e.target)) {
+      menu.close();
+    }
+  });
 
   window.addEventListener("keydown", (e) => {
     const t = e.target;
-    // Inline editors and the separator <select> keep their own keys.
-    if ((t instanceof HTMLInputElement && t !== search) || t instanceof HTMLSelectElement) return;
+    // Inline editors keep their own keys.
+    if (t instanceof HTMLInputElement && t !== search) return;
+    if (menu.keyDown(e)) {
+      e.preventDefault();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.code === "KeyK") {
+      e.preventDefault();
+      openMenu();
+      return;
+    }
     if (e.key === "Enter") {
       if (e.isComposing || t instanceof HTMLButtonElement) return;
       e.preventDefault();
@@ -331,14 +583,19 @@ export function mountList(cfg: ListConfig): ListView {
       search.focus();
       void refresh();
     } else {
+      menu.close();
       selection.reset();
     }
   });
   void api.onHistoryChanged(() => void refresh());
+  void api.persistSize().catch((e: unknown) => console.error("Could not restore window size", e));
 
   search.focus();
-  paint(selection.state());
+  setSeparator(separator);
   void refresh();
 
-  return { refresh };
+  return {
+    refresh,
+    removeLater,
+  };
 }
