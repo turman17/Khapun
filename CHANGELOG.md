@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- Previews for copied files: videos, PDFs and documents get a thumbnail from the system (QuickLook on macOS, the shell on Windows) in the row and the preview pane.
+
 ## [0.1.3] - 2026-12-15
 
 ### Added
