@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Windows build: clipboard handles for file and image paste; Linux and Windows lint fixes.
+- The list and footer stay in place when the Accessibility banner hides.
+
 ## [0.1.4] - 2026-12-15
 
 ### Added
