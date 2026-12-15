@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::classify::{self, Classification};
 use crate::clipboard_meta::{ClipboardMeta, Concealment, OsClipboardMeta};
 use crate::ipc::EntryKind;
-use crate::media::image_hash;
+use crate::media::{decode_image_file, image_hash};
 use crate::store::content_hash;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -162,6 +162,9 @@ pub struct NewClip {
     pub image: Option<ImageData>,
     pub source_app: Option<String>,
     pub as_secret: bool,
+    /// The original file an `Image` entry was decoded from (a Finder/Explorer
+    /// file copy); `None` for a clipboard bitmap copy (e.g. a screenshot).
+    pub source_path: Option<PathBuf>,
 }
 
 pub struct Watcher {
@@ -235,7 +238,11 @@ impl Watcher {
             .map(|new| new.text)
     }
 
-    /// Check metadata and source app before reading clipboard text where possible.
+    /// Check metadata and source app before reading clipboard text where
+    /// possible. Wraps [`Watcher::poll_once_multi`] with the usual
+    /// at-most-one-clip result; a Finder/Explorer copy of several image files
+    /// is the one case with more than one, handled by
+    /// [`spawn_with_new_text`] via `poll_once_multi` directly.
     pub fn poll_once_with(
         &mut self,
         source: &mut dyn ClipboardSource,
@@ -243,9 +250,25 @@ impl Watcher {
         source_app: Option<String>,
         last_hash: &mut Option<String>,
     ) -> Option<NewClip> {
+        self.poll_once_multi(source, meta, source_app, last_hash)
+            .into_iter()
+            .next()
+    }
+
+    /// Like [`Watcher::poll_once_with`], but a copy of several image files
+    /// (all with an image extension) is reported as one `NewClip` per file,
+    /// oldest first: recording them in that order leaves History showing
+    /// them newest-first in the original list order.
+    pub fn poll_once_multi(
+        &mut self,
+        source: &mut dyn ClipboardSource,
+        meta: &dyn ClipboardMeta,
+        source_app: Option<String>,
+        last_hash: &mut Option<String>,
+    ) -> Vec<NewClip> {
         let token = meta.change_token();
         if token.is_some() && token == self.last_change_token {
-            return None;
+            return Vec::new();
         }
         let config = self.flags.config();
         let concealed = if config.honour_concealed {
@@ -256,14 +279,14 @@ impl Watcher {
         // Fail closed: do not read, and keep the change unseen so the next
         // poll checks it again.
         if concealed == Concealment::Unknown {
-            return None;
+            return Vec::new();
         }
         self.last_change_token = token;
         if concealed == Concealment::Concealed {
             self.count_blocked(meta);
             *last_hash = None;
             self.flags.clear_own_write();
-            return None;
+            return Vec::new();
         }
         let ignored = source_app
             .as_deref()
@@ -272,7 +295,7 @@ impl Watcher {
             self.count_blocked(meta);
             *last_hash = None;
             self.flags.clear_own_write();
-            return None;
+            return Vec::new();
         }
         self.clear_blocked_marker();
         let text = source.read_text().filter(|text| !text.trim().is_empty());
@@ -291,16 +314,32 @@ impl Watcher {
         // Finder puts the file names in the text and the paths in the file
         // list; Explorer puts only the list.
         let files = files.filter(|files| text.as_deref().is_none_or(|t| names_files(t, files)));
-        let (text, kind) = match files {
-            Some(files) => (Some(join_paths(&files)), Some(EntryKind::File)),
-            None => (text, None),
+        let (text, kind, image_files) = match files {
+            Some(files) => match classify::classify_paths(files.clone()) {
+                Classification::ImageFiles(paths) => {
+                    (Some(join_paths(&files)), EntryKind::File, Some(paths))
+                }
+                _ => (Some(join_paths(&files)), EntryKind::File, None),
+            },
+            None => match text {
+                Some(text) => match classify::classify(&text) {
+                    Classification::ImageFiles(paths) => (Some(text), EntryKind::File, Some(paths)),
+                    Classification::Text => (Some(text), EntryKind::Text, None),
+                    Classification::Link(_) => (Some(text), EntryKind::Link, None),
+                    Classification::File(_) => (Some(text), EntryKind::File, None),
+                },
+                None => (None, EntryKind::Text, None),
+            },
         };
         let Some(text) = text else {
             *last_hash = None;
             if !media_due {
-                return None;
+                return Vec::new();
             }
-            return self.poll_image(source, source_app, ignored, &config);
+            return self
+                .poll_image(source, source_app, ignored, &config)
+                .into_iter()
+                .collect();
         };
         self.last_image_hash = None;
         let hash = content_hash(&text);
@@ -313,28 +352,28 @@ impl Watcher {
             if own_hash(&own_write) {
                 *own_write = None;
             }
-            return None;
+            return Vec::new();
         }
         *last_hash = Some(hash.clone());
         if own_hash(&own_write.take()) {
-            return None;
+            return Vec::new();
         }
         drop(own_write);
         if self.flags.paused.load(Ordering::SeqCst) {
-            return None;
+            return Vec::new();
         }
-        let kind = kind.unwrap_or_else(|| match classify::classify(&text) {
-            Classification::Text => EntryKind::Text,
-            Classification::Link(_) => EntryKind::Link,
-            Classification::File(_) => EntryKind::File,
-        });
-        Some(NewClip {
+        let as_secret = ignored && config.ignored_as_secret;
+        if let Some(paths) = image_files {
+            return decode_image_files(paths, source_app, as_secret);
+        }
+        vec![NewClip {
             kind,
             text,
             image: None,
             source_app,
-            as_secret: ignored && config.ignored_as_secret,
-        })
+            as_secret,
+            source_path: None,
+        }]
     }
 
     /// The clipboard holds no text: report a new image, unless it is the
@@ -369,6 +408,7 @@ impl Watcher {
             image: Some(image),
             source_app,
             as_secret: ignored && config.ignored_as_secret,
+            source_path: None,
         })
     }
 
@@ -427,6 +467,39 @@ fn join_paths(files: &[PathBuf]) -> String {
         .map(|file| file.to_string_lossy())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Decode each image file into its own `Image` clip (falling back to a
+/// `File` clip for a path the `image` crate cannot decode, e.g. HEIC),
+/// oldest first: recording them in that order leaves History showing them
+/// newest-first in the original list order.
+fn decode_image_files(
+    paths: Vec<PathBuf>,
+    source_app: Option<String>,
+    as_secret: bool,
+) -> Vec<NewClip> {
+    paths
+        .into_iter()
+        .rev()
+        .map(|path| match decode_image_file(&path) {
+            Some(image) => NewClip {
+                kind: EntryKind::Image,
+                text: String::new(),
+                image: Some(image),
+                source_app: source_app.clone(),
+                as_secret,
+                source_path: Some(path),
+            },
+            None => NewClip {
+                kind: EntryKind::File,
+                text: path.to_string_lossy().into_owned(),
+                image: None,
+                source_app: source_app.clone(),
+                as_secret,
+                source_path: None,
+            },
+        })
+        .collect()
 }
 
 struct Unconcealed;
@@ -491,10 +564,15 @@ pub fn spawn_with_new_text(
                             source_app.as_deref(),
                             &mut last_hash,
                         );
-                    } else if let Some(new_text) =
-                        watcher.poll_once_with(src, &OsClipboardMeta, source_app, &mut last_hash)
-                    {
-                        on_new(new_text);
+                    } else {
+                        for new_clip in watcher.poll_once_multi(
+                            src,
+                            &OsClipboardMeta,
+                            source_app,
+                            &mut last_hash,
+                        ) {
+                            on_new(new_clip);
+                        }
                     }
                 }
                 thread::sleep(POLL_INTERVAL);
@@ -1066,5 +1144,83 @@ mod tests {
         assert!(watcher
             .poll_once_with(&mut src, &PLAIN, None, &mut last)
             .is_some());
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("khapun-watcher-{name}-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A real, tiny, valid PNG on disk (the `image` crate sniffs the format
+    /// from its content, not the file name, so the chosen extension here
+    /// only has to be one classify.rs treats as an image).
+    fn temp_image(dir: &std::path::Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            crate::media::encode_png_bytes(&[9, 8, 7, 255], 1, 1).unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn copying_several_image_files_records_one_image_clip_each_newest_first() {
+        let dir = temp_dir("multi");
+        let a = temp_image(&dir, "a.png");
+        let b = temp_image(&dir, "b.jpg");
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            files: Some(vec![a.clone(), b.clone()]),
+            ..Default::default()
+        };
+        let clips = watcher.poll_once_multi(&mut src, &Token(1), None, &mut last);
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].kind, EntryKind::Image);
+        assert_eq!(clips[0].source_path.as_deref(), Some(b.as_path()));
+        assert_eq!(clips[1].kind, EntryKind::Image);
+        assert_eq!(clips[1].source_path.as_deref(), Some(a.as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_the_image_crate_cannot_decode_falls_back_to_a_file_clip() {
+        let dir = temp_dir("fallback");
+        let good = temp_image(&dir, "good.png");
+        let bad = dir.join("bad.heic");
+        std::fs::write(&bad, b"not actually an image").unwrap();
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            files: Some(vec![good.clone(), bad.clone()]),
+            ..Default::default()
+        };
+        let clips = watcher.poll_once_multi(&mut src, &Token(1), None, &mut last);
+        assert_eq!(clips.len(), 2);
+        // Reversed order: the undecodable file (last in the list) comes first.
+        assert_eq!(clips[0].kind, EntryKind::File);
+        assert_eq!(clips[0].text, bad.to_string_lossy());
+        assert!(clips[0].source_path.is_none());
+        assert_eq!(clips[1].kind, EntryKind::Image);
+        assert_eq!(clips[1].source_path.as_deref(), Some(good.as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_image_and_non_image_files_stay_a_single_file_entry() {
+        let dir = temp_dir("mixed");
+        let image = temp_image(&dir, "a.png");
+        let doc = dir.join("doc.pdf");
+        std::fs::write(&doc, b"pdf bytes").unwrap();
+        let (_, mut watcher, _, mut last) = setup();
+        let mut src = RichSource {
+            files: Some(vec![image, doc]),
+            ..Default::default()
+        };
+        let clips = watcher.poll_once_multi(&mut src, &Token(1), None, &mut last);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].kind, EntryKind::File);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
