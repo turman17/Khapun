@@ -134,6 +134,16 @@ pub struct Evicted {
     pub keychain_refs: Vec<String>,
 }
 
+/// An entry [`Store::thumbnail_backfill_candidates`] found that could use a
+/// thumbnail but never got one, with the single file the OS thumbnailer
+/// should be pointed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillCandidate {
+    pub id: i64,
+    pub kind: EntryKind,
+    pub path: PathBuf,
+}
+
 pub struct Store {
     conn: Connection,
     cipher: Option<Cipher>,
@@ -360,13 +370,14 @@ impl Store {
         self.delete_where("kind = 'image'", &[])
     }
 
-    /// Record a thumbnail generated off-thread for a `File` entry (see
-    /// `thumbs.rs`): unlike [`Store::record_image`], the row's own kind
-    /// stays `file`; `media_path`/`width`/`height` just go from empty to
-    /// filled in. Deleting the row deletes the thumbnail the same way as an
+    /// Record a thumbnail generated off-thread for a `File` entry, or a
+    /// stand-in thumbnail for an `Image` entry whose saved file had gone
+    /// missing (see `thumbs.rs`): unlike [`Store::record_image`], the
+    /// row's own kind is untouched; `media_path`/`width`/`height` just
+    /// change. Deleting the row deletes the thumbnail the same way as an
     /// image's own file ([`Store::delete_where`] does not look at `kind`).
-    /// `NotFound` if the row is gone or was recopied as something other
-    /// than a file meanwhile; the caller then simply does not emit
+    /// `NotFound` if the row is gone or was recopied as a `Text` or `Link`
+    /// entry meanwhile; the caller then simply does not emit
     /// `history-changed`.
     pub fn set_thumbnail(
         &mut self,
@@ -377,11 +388,86 @@ impl Store {
     ) -> Result<Entry> {
         self.ensure_unlocked()?;
         self.update_one(
-            "UPDATE entries SET media_path = ?1, width = ?2, height = ?3 WHERE id = ?4 AND kind = 'file'",
+            "UPDATE entries SET media_path = ?1, width = ?2, height = ?3
+             WHERE id = ?4 AND kind IN ('file', 'image')",
             params![path.to_string_lossy(), width, height, id],
             id,
         )?;
         self.get(id)
+    }
+
+    /// Entries a thumbnail could be generated for but never got one: a
+    /// `File` entry from before this feature existed (`media_path` still
+    /// empty), or an `Image` entry whose saved PNG has since vanished from
+    /// disk (something outside Khapun, e.g. the user clearing the media
+    /// folder by hand) while its original file is still there. Secrets are
+    /// skipped; a `File` entry must still name exactly one existing file,
+    /// and a stale `Image` entry's original must still be a single
+    /// existing file. Used for the startup backfill and to re-check a
+    /// queued backfill job right before it runs (`commands::thumbs`), so a
+    /// job behind others in the low-priority queue skips cleanly if the
+    /// entry was deleted, or stopped qualifying, while it waited.
+    pub fn thumbnail_backfill_candidates(&self) -> Result<Vec<BackfillCandidate>> {
+        self.ensure_unlocked()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, content, enc, media_path, source_path FROM entries
+             WHERE is_secret = 0 AND
+                 ((kind = 'file' AND media_path IS NULL) OR
+                  (kind = 'image' AND media_path IS NOT NULL))",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, content, enc, media_path, source_path) = row?;
+            match kind.as_str() {
+                "file" => {
+                    let content = if enc {
+                        let cipher = self.cipher.as_ref().ok_or(CryptoError::InvalidCiphertext)?;
+                        decrypt_content(cipher, "file", &content)?
+                    } else {
+                        content
+                    };
+                    if let Some(path) = crate::commands::thumbs::single_file_path(&content) {
+                        out.push(BackfillCandidate {
+                            id,
+                            kind: EntryKind::File,
+                            path,
+                        });
+                    }
+                }
+                "image" => {
+                    // The SQL already requires `media_path IS NOT NULL`.
+                    let Some(media_path) = media_path else {
+                        continue;
+                    };
+                    if Path::new(&media_path).is_file() {
+                        continue; // the saved PNG is fine; nothing to backfill
+                    }
+                    let Some(source_path) = source_path else {
+                        continue;
+                    };
+                    let path = PathBuf::from(source_path);
+                    if path.is_file() {
+                        out.push(BackfillCandidate {
+                            id,
+                            kind: EntryKind::Image,
+                            path,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Change how many entries [`Store::list`] returns for History.

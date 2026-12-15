@@ -284,6 +284,9 @@ pub fn run() {
             start_watcher(handle, flags);
             start_retention(handle);
             updater::start_schedule(handle);
+            if !newer {
+                commands::schedule_thumbnail_backfill(handle.clone());
+            }
             if newer {
                 // Nothing works until the user resets; show History so they
                 // see the panel explaining why instead of an empty tray app.
