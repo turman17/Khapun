@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-15
+
 ### Added
 - Self-update: Khapun checks GitHub Releases on launch and every 6 hours; "Update to X…" in the tray and Install with progress in Settings › About; a toggle in Settings › General.
 - Image files copied in Finder or Explorer (png, jpg, gif, webp, bmp, tiff) become image entries with thumbnails; pasting gives both the file and the picture.
