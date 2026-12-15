@@ -25,10 +25,12 @@ pub enum ThumbError {
     #[allow(dead_code)]
     #[error("thumbnails are not available on this platform")]
     Unsupported,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     #[error("thumbnail generation timed out")]
     Timeout,
     #[error("thumbnail generation failed: {0}")]
     Io(#[from] std::io::Error),
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     #[error("no thumbnail was produced")]
     NoThumbnail,
     #[error("could not decode the generated thumbnail")]
