@@ -8,7 +8,7 @@ Read `docs/specs/clipboard-manager.md` (what and acceptance criteria) and `docs/
 
 - Tauri 2: Rust core in `src-tauri/`, WebView UI in `src/` (vanilla TypeScript + Vite, no framework). Package manager: `bun`.
 - macOS 13+, Windows 10+, Ubuntu 22.04+ from one repo; CI builds all three.
-- Rust: `arboard` (clipboard), `rusqlite` bundled (history), `keyring` (secrets), `enigo` (synthesized paste), plugins `global-shortcut` and `autostart`. No network, no telemetry.
+- Rust: `arboard` (clipboard), `rusqlite` bundled (history), `keyring` (secrets), `enigo` (synthesized paste), plugins `global-shortcut` and `autostart`. No network except the update check against GitHub Releases (tauri-plugin-updater); no telemetry.
 - Dependencies: avoid. Anything new needs a one-line reason in the PR.
 
 ## Architecture
