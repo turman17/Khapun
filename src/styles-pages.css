@@ -284,3 +284,33 @@
 .about-version {
   color: var(--secondary);
 }
+
+/* The available update: title, date, notes, then progress and Install. */
+.update-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-top: var(--hair) solid var(--hairline);
+}
+
+.update-notes {
+  max-height: calc(var(--control) * 5);
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-size: var(--text-secondary);
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.update-progress {
+  flex: 1;
+  height: var(--space-1);
+  accent-color: var(--accent);
+}

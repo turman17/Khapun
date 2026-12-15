@@ -2,7 +2,7 @@
 // Every control saves on change; a backend error shows under the field and the
 // control reverts to the last accepted value. Saves from other windows arrive
 // as `settings-changed` and update the controls in place.
-import { DEFAULT_SETTINGS, SEPARATORS, isHistoryLocked, isHistoryNewer, splitFieldError, statsLocked, type Separator, type Settings } from "./ipc";
+import { DEFAULT_SETTINGS, SEPARATORS, isHistoryLocked, isHistoryNewer, splitFieldError, statsLocked, updateStatusText, type Separator, type Settings, type UpdateState } from "./ipc";
 import { acceleratorFromKey, formatAccelerator } from "./hotkey";
 import {
   SettingsModel,
@@ -50,7 +50,7 @@ async function save(patch: SettingsPatch, error: HTMLElement): Promise<boolean> 
   return false;
 }
 
-function toggleRow(title: string, hint: string, key: "launchAtLogin" | "honourConcealed" | "ignoredAsSecret"): HTMLElement {
+function toggleRow(title: string, hint: string, key: "launchAtLogin" | "honourConcealed" | "ignoredAsSecret" | "autoUpdate"): HTMLElement {
   let error: HTMLElement | null = null;
   const toggle = switchEl(title, model.current[key], (on) => (error ? save({ [key]: on }, error) : Promise.resolve(false)));
   // A save in flight settles the switch itself.
@@ -354,6 +354,7 @@ function generalPage(): HTMLElement {
   return section(
     "General",
     toggleRow("Launch at login", "Start Khapun when you log in.", "launchAtLogin"),
+    toggleRow("Check for updates automatically", "Looks for a new version on GitHub at launch and every 6 hours.", "autoUpdate"),
     historySizeRow(),
     selectRow(
       "Keep history for",
@@ -564,6 +565,68 @@ function permissionsPage(): HTMLElement {
 
 // ---- About ----
 
+/** "Check for updates", the status line, and the available version with its
+ * notes, Install button and download progress. Follows `update-state`. */
+function updatesBox(): HTMLElement {
+  const check = el("button", "button", "Check for updates");
+  check.type = "button";
+  const row = fieldRow("Updates", "", check);
+
+  const detail = el("div", "update-detail");
+  const title = el("div", "field-title");
+  const date = el("div", "field-hint");
+  const notes = el("p", "update-notes selectable");
+  const progress = el("progress", "update-progress");
+  progress.max = 100;
+  const install = el("button", "button primary", "Install update");
+  install.type = "button";
+  const actions = el("div", "update-actions");
+  actions.append(progress, install);
+  detail.append(title, date, notes, actions);
+
+  const box = el("div", "group-box");
+  box.append(row.row, detail);
+
+  const render = (state: UpdateState): void => {
+    const busy = state.status === "downloading" || state.status === "ready";
+    row.hint.textContent = updateStatusText(state);
+    row.hint.hidden = false;
+    check.disabled = busy || state.status === "checking" || state.status === "unavailable";
+    detail.hidden = !(state.version && (state.status === "available" || state.status === "error" || busy));
+    title.textContent = `Khapun ${state.version ?? ""}`;
+    date.textContent = state.date ? `Released ${new Date(state.date).toLocaleDateString()}` : "";
+    date.hidden = !state.date;
+    notes.textContent = state.notes ?? "";
+    notes.hidden = !state.notes;
+    progress.hidden = !busy;
+    progress.value = state.progress ?? 0;
+    install.disabled = busy;
+    install.textContent = state.status === "error" ? "Try again" : "Install update";
+  };
+
+  check.addEventListener("click", () => {
+    showError(row.error, null);
+    api.updates
+      .checkUpdate()
+      .then(render)
+      .catch((e: unknown) => showError(row.error, errorText(e)));
+  });
+  install.addEventListener("click", () => {
+    showError(row.error, null);
+    install.disabled = true;
+    api.updates.installUpdate().catch((e: unknown) => {
+      install.disabled = false;
+      showError(row.error, errorText(e));
+    });
+  });
+  void api.updates.onUpdateState(render);
+  api.updates
+    .updateState()
+    .then(render)
+    .catch((e: unknown) => showError(row.error, errorText(e)));
+  return box;
+}
+
 function aboutPage(): HTMLElement {
   const page = el("div", "section about");
   const repo = el("p", "selectable", "https://github.com/turman17/khapun");
@@ -576,8 +639,9 @@ function aboutPage(): HTMLElement {
     el("h2", "section-heading", "Khapun"),
     version,
     el("p", "", "Copy many snippets, pick several by number, paste them all at once. Named after хапун, the Ukrainian grabber spirit."),
-    el("p", "field-hint", "Licensed under GPL-3.0. No network, no telemetry."),
+    el("p", "field-hint", "Licensed under GPL-3.0. No telemetry; the only network use is the update check."),
     repo,
+    updatesBox(),
   );
   return page;
 }

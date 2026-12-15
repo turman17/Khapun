@@ -7,7 +7,9 @@
 // a shortcut ending in X is reported as "Already in use".
 // `?locked=1` makes the history undecryptable until "Start a fresh history".
 // `?newer=1` makes it look written by a newer Khapun, same way out.
-import { DEFAULT_SETTINGS, HISTORY_LOCKED, HISTORY_NEWER, type Entry, type MediaStats, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi } from "./ipc";
+// `?update=0.9.9` announces that version as available (checks find it, Install
+// simulates the download); without it checks report up to date.
+import { DEFAULT_SETTINGS, HISTORY_LOCKED, HISTORY_NEWER, type Entry, type MediaStats, type PermissionStatus, type SecurityStats, type Separator, type Settings, type SettingsApi, type UpdateApi, type UpdateState } from "./ipc";
 import { joinTexts, type Api } from "./list";
 
 const SAMPLES = [
@@ -240,6 +242,50 @@ export function mockApi(): Api {
   };
 }
 
+export function mockUpdateApi(): UpdateApi {
+  const version = new URLSearchParams(location.search).get("update");
+  const none = { version: null, notes: null, date: null, progress: null, error: null };
+  const found: Omit<UpdateState, "status"> = version
+    ? { ...none, version, notes: "Auto-updates.\nImage files copied in Finder show up as images.", date: "2026-12-15T10:00:00Z" }
+    : none;
+  let state: UpdateState = { status: version ? "available" : "idle", ...found };
+  const listeners = new Set<(state: UpdateState) => void>();
+  const set = (next: UpdateState): void => {
+    state = next;
+    listeners.forEach((h) => h(structuredClone(state)));
+  };
+  const copy = (): Promise<UpdateState> => Promise.resolve(structuredClone(state));
+
+  return {
+    updateState: copy,
+    checkUpdate() {
+      if (state.status === "checking" || state.status === "downloading" || state.status === "ready") return copy();
+      set({ ...state, status: "checking", error: null });
+      window.setTimeout(() => set(version ? { status: "available", ...found } : { status: "upToDate", ...none }), 800);
+      return copy();
+    },
+    installUpdate() {
+      if (state.status !== "available") return Promise.reject("no update to install; check for updates first");
+      set({ ...state, status: "downloading", progress: 0 });
+      const timer = window.setInterval(() => {
+        const progress = Math.min(100, (state.progress ?? 0) + 10);
+        if (progress < 100) {
+          set({ ...state, progress });
+          return;
+        }
+        window.clearInterval(timer);
+        set({ ...state, status: "ready", progress: 100 });
+        console.info("[mock] install and relaunch", version);
+      }, 200);
+      return Promise.resolve();
+    },
+    onUpdateState(handler) {
+      listeners.add(handler);
+      return Promise.resolve(() => listeners.delete(handler));
+    },
+  };
+}
+
 export function mockSettingsApi(): SettingsApi {
   const params = new URLSearchParams(location.search);
   const stored = localStorage.getItem(SETTINGS_KEY);
@@ -313,6 +359,7 @@ export function mockSettingsApi(): SettingsApi {
     pasteLast: () => log("paste last"),
     mediaStats: () => copy<MediaStats>({ bytes: 2_458_112, images: 2 }),
     clearImages: () => log("clear images"),
+    updates: mockUpdateApi(),
     openWindow(label) {
       location.href = label === "history" ? "/index.html" : `/${label}.html`;
       return Promise.resolve();

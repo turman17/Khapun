@@ -87,8 +87,17 @@
       }
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJEQjMxMUJCOThFRjlGMTAKUldRUW4rK1l1eEd6TFpHVWtxdjdpakFQcWRNNERGeGFXVHRjcUY2TFJ3My8wN3FiaEhJK3BWNW8K",
+      "endpoints": [
+        "https://github.com/turman17/Khapun/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": [
       "app",
       "dmg",

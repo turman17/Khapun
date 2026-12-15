@@ -31,6 +31,11 @@
 //   reveal_entry(id)                                (file/image: show in Finder/Explorer)
 //   media_stats() -> MediaStats
 //   clear_images()                                  (deletes every image entry's file)
+//   update_state() -> UpdateState
+//   check_update() -> UpdateState                   (starts a check, resolves at once;
+//                                                   the outcome arrives as update-state)
+//   install_update()                                (downloads the available update,
+//                                                   installs it and relaunches Khapun)
 // Errors: list_entries, security_stats, copy_entries and paste_entries reject
 // with exactly HISTORY_LOCKED while encrypted rows cannot be read (key missing
 // or wrong), or exactly HISTORY_NEWER while the file was written by a newer
@@ -41,6 +46,9 @@
 //   history-changed (no payload): the list changed, call list_entries again.
 //   settings-changed (payload: Settings): after every successful set_settings,
 //   set_encryption, complete_onboarding and tray toggle.
+//   update-state (payload: UpdateState): on every updater state change (checks
+//   on launch after 10 s and every 6 h while autoUpdate is on, manual checks,
+//   download progress).
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -108,6 +116,8 @@ export interface Settings {
   ignoredApps: string[];
   /** Record copies from ignored apps as Secret instead of dropping them. */
   ignoredAsSecret: boolean;
+  /** Check GitHub Releases for a newer Khapun on launch and every 6 hours. */
+  autoUpdate: boolean;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
@@ -134,6 +144,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
     "Passwords",
   ],
   ignoredAsSecret: false,
+  autoUpdate: true,
 });
 
 export const PERMISSION_KINDS = ["accessibility", "keychain"] as const;
@@ -160,8 +171,29 @@ export interface SecurityStats {
 export const WINDOW_LABELS = ["history", "favorites", "settings", "welcome"] as const;
 export type WindowLabel = (typeof WINDOW_LABELS)[number];
 
+export const UPDATE_STATUSES = ["idle", "checking", "available", "downloading", "ready", "upToDate", "error", "unavailable"] as const;
+/** idle: no check finished yet; ready: downloaded, installing and relaunching;
+ * unavailable: this build has no updater configuration. */
+export type UpdateStatus = (typeof UPDATE_STATUSES)[number];
+
+/** `update_state()` and the `update-state` event. */
+export interface UpdateState {
+  status: UpdateStatus;
+  /** The announced version while one is available (or downloading, or failed to install). */
+  version: string | null;
+  /** Release notes of that version. */
+  notes: string | null;
+  /** Release date of that version, RFC 3339. */
+  date: string | null;
+  /** 0-100 while downloading. */
+  progress: number | null;
+  /** One user-facing line when status is "error". */
+  error: string | null;
+}
+
 export const HISTORY_CHANGED = "history-changed";
 export const SETTINGS_CHANGED = "settings-changed";
+export const UPDATE_STATE = "update-state";
 /** Rejection text of list_entries and security_stats while history is locked. */
 export const HISTORY_LOCKED = "history-locked";
 /** Rejection text while the history file was written by a newer Khapun. */
@@ -282,6 +314,64 @@ export function clearImages(): Promise<void> {
   return invoke("clear_images");
 }
 
+export function updateState(): Promise<UpdateState> {
+  return invoke("update_state");
+}
+
+/** Starts a check; resolves with the state right after it started. */
+export function checkUpdate(): Promise<UpdateState> {
+  return invoke("check_update");
+}
+
+/** Downloads, installs and relaunches; progress arrives as update-state. */
+export function installUpdate(): Promise<void> {
+  return invoke("install_update");
+}
+
+export function onUpdateState(handler: (state: UpdateState) => void): Promise<UnlistenFn> {
+  return listen<UpdateState>(UPDATE_STATE, (event) => handler(event.payload));
+}
+
+/** One status line for Settings › About. */
+export function updateStatusText(state: UpdateState): string {
+  const version = state.version ?? "the update";
+  switch (state.status) {
+    case "idle":
+      return "Not checked yet.";
+    case "checking":
+      return "Checking for updates…";
+    case "available":
+      return `Khapun ${version} is available.`;
+    case "downloading":
+      return `Downloading ${version}… ${state.progress ?? 0}%`;
+    case "ready":
+      return "Installing… Khapun will relaunch.";
+    case "upToDate":
+      return "Khapun is up to date.";
+    case "error": {
+      const error = state.error ?? "unknown error";
+      return error.charAt(0).toUpperCase() + error.slice(1);
+    }
+    case "unavailable":
+      return "Updates are not available for this build.";
+  }
+}
+
+/** The version to announce in a toast: an available one not announced before. */
+export function versionToAnnounce(state: UpdateState, announced: string | null): string | null {
+  return state.status === "available" && state.version && state.version !== announced ? state.version : null;
+}
+
+/** Backend for the updater UI (Settings › About, the History toast). */
+export interface UpdateApi {
+  updateState: typeof updateState;
+  checkUpdate: typeof checkUpdate;
+  installUpdate: typeof installUpdate;
+  onUpdateState: typeof onUpdateState;
+}
+
+export const updateApi: UpdateApi = { updateState, checkUpdate, installUpdate, onUpdateState };
+
 /** Tauri rejects with the bare string, the mock with an Error. */
 export function isHistoryLocked(error: unknown): boolean {
   return (error instanceof Error ? error.message : String(error)) === HISTORY_LOCKED;
@@ -327,6 +417,7 @@ export interface SettingsApi {
   appVersion: typeof appVersion;
   mediaStats: typeof mediaStats;
   clearImages: typeof clearImages;
+  updates: UpdateApi;
 }
 
 export const settingsApi: SettingsApi = {
@@ -345,4 +436,5 @@ export const settingsApi: SettingsApi = {
   appVersion,
   mediaStats,
   clearImages,
+  updates: updateApi,
 };

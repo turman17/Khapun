@@ -53,6 +53,48 @@ anyway".
 
 The repository must be public before users (and Homebrew) can download the assets.
 
+## Updates
+
+Installed apps update themselves (`tauri-plugin-updater`, `src-tauri/src/updater.rs`) from
+`https://github.com/turman17/Khapun/releases/latest/download/latest.json`, the manifest
+tauri-action attaches to each release. It lists one signed bundle per platform
+(`darwin-aarch64`, `darwin-x86_64`, `windows-x86_64` via the NSIS installer, `linux-x86_64` via
+the AppImage). The app checks each bundle's minisign signature against the public key in
+`src-tauri/tauri.conf.json` (`plugins.updater.pubkey`) before installing it.
+
+The key pair was made once with the Tauri CLI, with a password:
+```sh
+bun tauri signer generate -w ~/.tauri/khapun.key
+```
+`~/.tauri/khapun.key.pub` went into `tauri.conf.json`; the private key `~/.tauri/khapun.key`
+never goes into the repo. It and its password are the repository secrets
+`TAURI_SIGNING_PRIVATE_KEY` (the file's content) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`:
+```sh
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/khapun.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+```
+Losing the private key means no installed app can update again (a new key needs a manual
+install of a build that carries the new public key), so keep a copy in a password manager.
+
+`release.yml` passes both secrets to the build jobs; `bundle.createUpdaterArtifacts` makes the
+bundler sign each bundle (`.app.tar.gz.sig`, `-setup.exe.sig`, `.AppImage.sig`), and
+tauri-action (`includeUpdaterJson`) adds each platform to the release's `latest.json`. Without
+the key secret the jobs turn `createUpdaterArtifacts` off and still build the installers; the
+`check-updater-assets` job then warns that `latest.json` is missing (it also warns about a
+platform missing from it). Builds made without the key can still update from later signed
+releases; a local build with `plugins.updater` removed reports "Updates are not available for
+this build".
+
+Caveats:
+- `releases/latest/download/…` serves the newest **published, non-prerelease** release: installed
+  apps see a version only after its draft is published.
+- 0.1.2 and older have no updater: 0.1.3 must be installed by hand (say so in its release notes).
+  0.1.3 → 0.1.4 is the first real self-update; test it on each OS before relying on it.
+- On macOS the update replaces the `.app` in place; an app in a folder the user cannot write
+  asks for an administrator password. Ad-hoc signed builds may lose the Accessibility grant on
+  every update (see below).
+- `.deb` installs are not self-updated; the app tells those users to download the package.
+
 ## Accessibility and ad-hoc signing
 
 macOS ties the Accessibility grant to the app's code signature. An ad-hoc signature changes with
