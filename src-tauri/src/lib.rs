@@ -47,6 +47,12 @@ pub(crate) fn show_window(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
         center_on_cursor_monitor(app, &window);
         let _ = window.show();
+        // A macOS panel becomes key on show without activating Khapun;
+        // activating would pull the user out of a full-screen app's Space.
+        #[cfg(target_os = "macos")]
+        if macos::is_panel(label) {
+            return;
+        }
         let _ = window.set_focus();
     }
 }
@@ -207,12 +213,15 @@ fn start_retention(app: &AppHandle) {
 pub fn run() {
     // Before any other thread exists (see `store::init_local_offset`).
     store::init_local_offset();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
-        ))
+        ));
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::list_entries,
             commands::toggle_favorite,

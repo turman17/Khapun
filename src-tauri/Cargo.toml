@@ -38,6 +38,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication", "NSPasteboard", "NSResponder", "NSWindow"] }
 # The Accessibility prompt's options dictionary (toll-free bridged to CFDictionary).
 objc2-foundation = { version = "0.3", features = ["NSDictionary", "NSString", "NSValue"] }
+# History and Favorites as non-activating NSPanels, so they open over full-screen apps.
+tauri-nspanel = "2.1"
 
 # Linux password-manager protection: the focused app and the clipboard's
 # targets over X11, the clipboard's MIME types over Wayland. Both are already
