@@ -4,10 +4,12 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
+
+pub(crate) mod thumbs;
 
 use crate::crypto::Cipher;
 use crate::ipc::{
@@ -60,9 +62,38 @@ impl AppState {
     }
 }
 
+/// The app handle, captured the first time [`notify_changed`] runs (which
+/// happens right after every recorded copy): lets the thumbnail worker
+/// (`thumbs.rs`), running on its own thread well after that call returns,
+/// reach the store and emit `history-changed` on its own.
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
 /// Tell every window that the history or favorites changed.
 pub fn notify_changed(app: &AppHandle) {
+    let _ = APP_HANDLE.get_or_init(|| app.clone());
     let _ = app.emit(HISTORY_CHANGED, ());
+}
+
+/// Called by the thumbnail worker once a `File` entry's thumbnail is ready:
+/// saves it on the row and tells the windows to re-query. A no-op if the app
+/// handle has not been captured yet (vanishingly unlikely: `record_copy`
+/// enqueues the job, and the watcher calls `notify_changed` right after) or
+/// the row is gone or was recopied as something other than a file meanwhile.
+pub(crate) fn thumbnail_ready(id: i64, thumb: thumbs::GeneratedThumb) {
+    let Some(app) = APP_HANDLE.get() else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let result: Result<(), String> = state.store().and_then(|mut store| {
+        store
+            .set_thumbnail(id, &thumb.path, thumb.width, thumb.height)
+            .map(|_| ())
+            .map_err(to_ipc)
+    });
+    match result {
+        Ok(()) => notify_changed(app),
+        Err(err) => eprintln!("khapun: thumbnail not saved: {err}"),
+    }
 }
 
 /// Tell every window the settings changed, with the full new settings.
@@ -292,13 +323,33 @@ pub fn record_copy(
     } else if new.as_secret {
         record_secret_copy(store, secrets, &new)?;
     } else {
-        store
+        let entry = store
             .record_typed_with_source_app(&new.text, new.source_app.as_deref(), new.kind)
             .map_err(to_ipc)?;
+        enqueue_thumbnail_if_needed(store, &entry);
     }
     let evicted = store.evict(cap).map_err(to_ipc)?;
     forget_secrets(secrets, &evicted.keychain_refs);
     Ok(())
+}
+
+/// Ask the OS for a thumbnail of a freshly recorded `File` entry that names
+/// exactly one existing file and has none yet (also covers an image file
+/// the `image` crate could not decode, e.g. HEIC/RAW: that too is recorded
+/// as a `File` entry). Runs off-thread (`thumbs.rs`) so recording the copy
+/// is never delayed; a no-op for a multi-file selection, an entry that
+/// already has a thumbnail, or a store with no media directory (tests).
+fn enqueue_thumbnail_if_needed(store: &Store, entry: &Entry) {
+    if entry.kind != EntryKind::File || entry.media_url.is_some() {
+        return;
+    }
+    let Some(media_dir) = store.media_dir() else {
+        return;
+    };
+    let Some(path) = thumbs::single_file_path(&entry.content) else {
+        return;
+    };
+    thumbs::enqueue(entry.id, path, media_dir.to_path_buf());
 }
 
 #[tauri::command]

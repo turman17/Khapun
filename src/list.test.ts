@@ -6,6 +6,7 @@ import {
   clipboardStatus,
   copiedLabel,
   dayLabel,
+  fileKindLabel,
   footerStatus,
   groupByDay,
   imageLabel,
@@ -102,6 +103,16 @@ test("imageLabel prefers the entry's label, else falls back to its pixel size", 
   expect(imageLabel(entry({ kind: "image", label: "Screenshot 2026-12-14 22:30" }))).toBe("Screenshot 2026-12-14 22:30");
   expect(imageLabel(entry({ kind: "image", label: null, width: 1280, height: 720 }))).toBe("Image 1280×720");
   expect(imageLabel(entry({ kind: "image", label: null, width: null, height: null }))).toBe("Image");
+});
+
+test("fileKindLabel reads the kind from the first path's extension, case-insensitively", () => {
+  expect(fileKindLabel("/Users/dev/Downloads/report.pdf")).toBe("PDF");
+  expect(fileKindLabel("/Users/dev/Movies/clip.MOV")).toBe("Video");
+  expect(fileKindLabel("/Users/dev/Documents/notes.docx")).toBe("Document");
+  expect(fileKindLabel("/Users/dev/bin/khapun")).toBe("File");
+  expect(fileKindLabel("")).toBe("File");
+  // Multi-file selections: the first line decides.
+  expect(fileKindLabel("/a/video.mp4\n/b/other.txt")).toBe("Video");
 });
 
 test("linkHost extracts the host, or null if it doesn't parse as a URL", () => {
