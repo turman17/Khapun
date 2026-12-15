@@ -41,7 +41,11 @@ pub fn statuses(secrets: &dyn SecretStore) -> Vec<PermissionStatus> {
 /// Bring up whatever the user has to change for `kind`.
 pub fn open(kind: PermissionKind) {
     match kind {
-        PermissionKind::Accessibility => paste::open_accessibility_settings(),
+        PermissionKind::Accessibility => {
+            // The system dialog adds Khapun to the list; the pane lets the user tick it.
+            prompt_accessibility();
+            paste::open_accessibility_settings();
+        }
         // The keychain asks by itself when the history key is stored
         // (`commands::open_permission`).
         PermissionKind::Keychain => {}
