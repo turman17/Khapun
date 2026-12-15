@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-15
+
 ### Fixed
 - The History and Favorites popups are non-activating panels, so they appear over full-screen apps and no longer switch Spaces.
 - A history file written by a newer Khapun shows a panel with "Start a fresh history" instead of crashing at launch.
