@@ -64,13 +64,15 @@ perl -0pi -e "s/\"version\": \"[^\"]*\"/\"version\": \"$version\"/" package.json
 perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$version\"/m" src-tauri/Cargo.toml
 perl -0pi -e "s/(name = \"khapun\"\nversion = )\"[^\"]*\"/\$1\"$version\"/" src-tauri/Cargo.lock
 perl -0pi -e "s/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$version] - $today\n/m" CHANGELOG.md
+# README download links name the asset version.
+perl -0pi -e "s/Khapun_\\d+\\.\\d+\\.\\d+_/Khapun_${version}_/g" README.md
 
 for f in package.json src-tauri/tauri.conf.json; do
   grep -q "\"version\": \"$version\"" "$f" || { echo "error: failed to stamp $f" >&2; exit 1; }
 done
 grep -q "^version = \"$version\"" src-tauri/Cargo.toml || { echo "error: failed to stamp Cargo.toml" >&2; exit 1; }
 
-git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json CHANGELOG.md
+git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json CHANGELOG.md README.md
 git commit -q -m "chore(release): $tag"
 git tag -a "$tag" -m "Khapun $version"
 

@@ -21,7 +21,6 @@
   [Linux (.deb)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.0_amd64.deb) ·
   [All releases](https://github.com/turman17/Khapun/releases/latest)
 
-  First release is being prepared; links go live with v0.1.0.
 </div>
 
 ![Khapun's History window in dark mode: numbered clipboard entries, selection circles and a live preview](docs/design/shots/history-dark.png)
