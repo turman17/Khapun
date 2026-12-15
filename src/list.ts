@@ -12,7 +12,7 @@ import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewW
 import { svg, type IconName } from "./icons";
 import * as ipc from "./ipc";
 import { lockedPanel, type LockedKind } from "./locked";
-import { SEPARATORS, isHistoryLocked, isHistoryNewer, type Entry, type EntryKind, type Separator } from "./ipc";
+import { SEPARATORS, isHistoryLocked, isHistoryNewer, type Entry, type EntryKind, type PermissionStatus, type Separator } from "./ipc";
 import { createMenu, type MenuItem } from "./menu";
 import { Selection, type Clock, type SelectionState } from "./selection";
 import { showToast } from "./toast";
@@ -55,6 +55,20 @@ export function clipboardStatus(ticked: number, mac: boolean, images = 0): strin
   if (images === 0) return `${what} on clipboard · ${mac ? "⌘V" : "Ctrl+V"} anywhere`;
   const whatImages = images === 1 ? "1 image" : `${images} images`;
   return `${what}, ${whatImages} · Enter pastes in order`;
+}
+
+/** Whether the "can't paste for you yet" banner should show: macOS only, and only
+ * while Accessibility is reported not granted (a stale grant from an older,
+ * differently-signed build looks the same as never granted). */
+export function showAccessibilityBanner(mac: boolean, statuses: readonly PermissionStatus[]): boolean {
+  return mac && statuses.some((s) => s.kind === "accessibility" && s.state === "notGranted");
+}
+
+export const ACCESSIBILITY_HINT = "Enter copies only until Accessibility is granted";
+
+/** Footer status: the Accessibility hint takes over while the banner is shown. */
+export function footerStatus(ticked: number, mac: boolean, images: number, bannerShown: boolean): string {
+  return bannerShown ? ACCESSIBILITY_HINT : clipboardStatus(ticked, mac, images);
 }
 
 /** Favorites search: label always; content only for non-secret, non-image entries
@@ -299,6 +313,17 @@ export function revealEntry(id: number): Promise<void> {
   return hasTauri() ? ipc.revealEntry(id) : Promise.resolve(console.info("[dev] reveal entry", id));
 }
 
+/** Accessibility/keychain status for the banner poll. In the dev mock, `?ax=denied`
+ * reports Accessibility as not granted (mirroring mockSettingsApi's Welcome/Settings check). */
+export function permissionStatus(): Promise<PermissionStatus[]> {
+  if (hasTauri()) return ipc.permissionStatus();
+  const denied = new URLSearchParams(location.search).get("ax") === "denied";
+  return Promise.resolve([
+    { kind: "accessibility", state: denied ? "notGranted" : "granted", detail: "" },
+    { kind: "keychain", state: "granted", detail: "" },
+  ]);
+}
+
 /** Actions menu items for a link/file/image entry's kind, above the shared window-specific ones. */
 export function kindActions(entry: Entry): MenuItem[] {
   const items: MenuItem[] = [];
@@ -359,6 +384,25 @@ export function mountList(cfg: ListConfig): ListView {
   types.title = "Type filtering is coming soon";
   header.append(back, el("span", "search-icon", svg("search")), search, chip, types);
 
+  // Accessibility banner: macOS only, shown while Accessibility isn't granted.
+  const banner = el("div", "ax-banner");
+  banner.hidden = true;
+  banner.setAttribute("role", "status");
+  const bannerText = el("div", "ax-banner-text");
+  bannerText.append(
+    el("p", "ax-banner-title", "Khapun can’t paste for you yet"),
+    el(
+      "p",
+      "ax-banner-hint",
+      "Already listed in System Settings? Remove Khapun there and add it again; each unsigned build has a new identity.",
+    ),
+  );
+  const bannerButton = button("button primary ax-banner-button", "Grant Accessibility");
+  bannerButton.addEventListener("click", () => {
+    void api.openPermission("accessibility").catch((e: unknown) => reportError("Could not open Accessibility settings", e));
+  });
+  banner.append(el("span", "ax-banner-icon", svg("lock")), bannerText, bannerButton);
+
   // Body: list | detail.
   const body = el("div", "panes");
   const listPane = el("div", "list-pane");
@@ -392,7 +436,7 @@ export function mountList(cfg: ListConfig): ListView {
   status.append(separatorButton, statusText);
   footer.append(status, el("span", "spacer"), pasteButton, actionsButton, menu.element);
 
-  root.replaceChildren(header, body, footer);
+  root.replaceChildren(header, banner, body, footer);
 
   let entries: Entry[] = [];
   let byId = new Map<number, Entry>();
@@ -406,6 +450,7 @@ export function mountList(cfg: ListConfig): ListView {
   /** Ticked ids + separator last sent to the clipboard (or queued to be). */
   let copiedKey = "";
   let copyTimer: number | undefined;
+  let bannerShown = false;
 
   function setSeparator(s: Separator): void {
     separator = s;
@@ -437,7 +482,7 @@ export function mountList(cfg: ListConfig): ListView {
     pasteButton.innerHTML = `<span>${n > 0 ? `Paste ${n}` : "Paste"}</span><kbd>${svg("enter")}</kbd>`;
     pasteButton.disabled = state.visibleIds.length === 0;
     const images = state.selected.filter((id) => byId.get(id)?.kind === "image").length;
-    statusText.textContent = clipboardStatus(n, IS_MAC, images);
+    statusText.textContent = footerStatus(n, IS_MAC, images, bannerShown);
     status.classList.toggle("live", n > 0);
     syncClipboard(state.selected);
     paintDetail(state);
@@ -807,6 +852,25 @@ export function mountList(cfg: ListConfig): ListView {
   });
   void api.onHistoryChanged(() => void refresh());
   void api.persistSize().catch((e: unknown) => console.error("Could not restore window size", e));
+
+  // Accessibility banner: polled only on macOS, only while the window is visible.
+  function pollAccessibility(): void {
+    if (document.hidden) return;
+    permissionStatus()
+      .then((statuses) => {
+        const show = showAccessibilityBanner(IS_MAC, statuses);
+        if (show === bannerShown) return;
+        bannerShown = show;
+        banner.hidden = !show;
+        paint(selection.state());
+      })
+      .catch((e: unknown) => console.error("Could not read permission status", e));
+  }
+  if (IS_MAC) {
+    pollAccessibility();
+    window.setInterval(pollAccessibility, 2000);
+    document.addEventListener("visibilitychange", pollAccessibility);
+  }
 
   search.focus();
   setSeparator(separator);
