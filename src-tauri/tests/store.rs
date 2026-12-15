@@ -876,3 +876,169 @@ fn set_thumbnail_on_a_missing_row_is_not_found() {
         .unwrap_err();
     assert_eq!(err.to_string(), StoreError::NotFound(999).to_string());
 }
+
+#[test]
+fn set_thumbnail_also_fills_in_media_fields_on_a_stale_image_row() {
+    let dir = std::env::temp_dir().join(format!(
+        "khapun-thumb-image-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.set_media_dir(&dir);
+    let gone_media = dir.join("gone.png"); // never written: simulates a deleted file
+    let id = store
+        .record_image("stale-hash", &gone_media, 1, 1, None, None)
+        .unwrap()
+        .id;
+    let thumb_path = dir.join("thumb.png");
+    std::fs::write(&thumb_path, b"fake png bytes").unwrap();
+
+    let entry = store.set_thumbnail(id, &thumb_path, 64, 36).unwrap();
+    assert_eq!(entry.kind, EntryKind::Image);
+    assert_eq!((entry.width, entry.height), (Some(64), Some(36)));
+    assert!(entry.media_url.is_some());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn thumbnail_backfill_candidates_selects_the_right_mixed_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "khapun-backfill-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.set_media_dir(&dir);
+
+    // Eligible: a `File` entry with no thumbnail yet, naming one real file.
+    let file_ok = dir.join("video.mov");
+    std::fs::write(&file_ok, b"x").unwrap();
+    let eligible_file = store
+        .record_typed_with_source_app(&file_ok.to_string_lossy(), None, EntryKind::File)
+        .unwrap()
+        .id;
+
+    // Not eligible: already has a thumbnail.
+    let file_done = dir.join("already.mov");
+    std::fs::write(&file_done, b"x").unwrap();
+    let has_thumbnail = store
+        .record_typed_with_source_app(&file_done.to_string_lossy(), None, EntryKind::File)
+        .unwrap()
+        .id;
+    let thumb_path = dir.join("already-thumb.png");
+    std::fs::write(&thumb_path, b"png").unwrap();
+    store
+        .set_thumbnail(has_thumbnail, &thumb_path, 4, 4)
+        .unwrap();
+
+    // Not eligible: names more than one file.
+    let multi_a = dir.join("a.mov");
+    let multi_b = dir.join("b.mov");
+    std::fs::write(&multi_a, b"x").unwrap();
+    std::fs::write(&multi_b, b"x").unwrap();
+    let multi_file = store
+        .record_typed_with_source_app(
+            &format!("{}\n{}", multi_a.display(), multi_b.display()),
+            None,
+            EntryKind::File,
+        )
+        .unwrap()
+        .id;
+
+    // Not eligible: the named file does not exist.
+    let missing_file = store
+        .record_typed_with_source_app(
+            &dir.join("missing.mov").to_string_lossy(),
+            None,
+            EntryKind::File,
+        )
+        .unwrap()
+        .id;
+
+    // Not eligible: secret.
+    let secret_source = dir.join("secret.mov");
+    std::fs::write(&secret_source, b"x").unwrap();
+    let secret_file = store
+        .record_typed_with_source_app(&secret_source.to_string_lossy(), None, EntryKind::File)
+        .unwrap()
+        .id;
+    store
+        .set_secret_ref(secret_file, Some("khapun-test-secret".into()))
+        .unwrap();
+
+    // Not eligible: a plain text entry.
+    let text_entry = store.record("just some text").unwrap().id;
+
+    // Not eligible: an `Image` entry whose saved file still exists.
+    let image_media_ok = dir.join("ok.png");
+    std::fs::write(&image_media_ok, b"png").unwrap();
+    let image_fine = store
+        .record_image("fine-hash", &image_media_ok, 2, 2, None, None)
+        .unwrap()
+        .id;
+
+    // Eligible: an `Image` entry whose saved file is gone, but the
+    // original it was copied from is still there.
+    let image_gone = dir.join("gone.png"); // never written
+    let image_source = dir.join("source.jpg");
+    std::fs::write(&image_source, b"jpg").unwrap();
+    let eligible_image = store
+        .record_image("stale-hash", &image_gone, 3, 3, None, Some(&image_source))
+        .unwrap()
+        .id;
+
+    // Not eligible: saved file gone and no original to fall back to.
+    let image_no_source = dir.join("gone-no-source.png");
+    let image_orphan = store
+        .record_image("orphan-hash", &image_no_source, 1, 1, None, None)
+        .unwrap()
+        .id;
+
+    // Not eligible: saved file gone and the original is also gone.
+    let image_both_gone = dir.join("gone2.png");
+    let image_source_gone = dir.join("source-gone.jpg");
+    let image_dead = store
+        .record_image(
+            "dead-hash",
+            &image_both_gone,
+            1,
+            1,
+            None,
+            Some(&image_source_gone),
+        )
+        .unwrap()
+        .id;
+
+    let candidates = store.thumbnail_backfill_candidates().unwrap();
+    let mut got: Vec<(i64, EntryKind)> = candidates.iter().map(|c| (c.id, c.kind)).collect();
+    got.sort_by_key(|(id, _)| *id);
+    let mut want = vec![
+        (eligible_file, EntryKind::File),
+        (eligible_image, EntryKind::Image),
+    ];
+    want.sort_by_key(|(id, _)| *id);
+    assert_eq!(got, want);
+
+    let file_candidate = candidates.iter().find(|c| c.id == eligible_file).unwrap();
+    assert_eq!(file_candidate.path, file_ok);
+    let image_candidate = candidates.iter().find(|c| c.id == eligible_image).unwrap();
+    assert_eq!(image_candidate.path, image_source);
+
+    // Rows kept alive only so their ids above are meaningful and the
+    // not-eligible assertion above is complete; silence unused warnings.
+    let _ = (
+        has_thumbnail,
+        multi_file,
+        missing_file,
+        text_entry,
+        image_fine,
+        image_orphan,
+        image_dead,
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

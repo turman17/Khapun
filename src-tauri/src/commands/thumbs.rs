@@ -5,9 +5,10 @@
 //! clipboard watcher.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::OnceLock;
 use std::thread;
+use std::time::Duration;
 
 use crate::media::MediaStore;
 
@@ -234,19 +235,33 @@ struct ThumbJob {
     id: i64,
     path: PathBuf,
     media_dir: PathBuf,
+    /// Re-checked right before generating, so a job that waited behind
+    /// others (a backfill job, queued at low priority behind new copies)
+    /// skips cleanly if the entry was deleted, or stopped qualifying as a
+    /// backfill candidate, while it waited. `None` for a job enqueued by a
+    /// fresh copy: it runs almost immediately, so the existing `kind`
+    /// guard in `Store::set_thumbnail` is enough.
+    still_pending: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
-/// Enqueue a thumbnail job for `id`; starts the single worker thread on
-/// first use. Jobs run one at a time, in the order they were enqueued, so
-/// pasting many files does not spawn a thumbnailer process per file.
-pub fn enqueue(id: i64, path: PathBuf, media_dir: PathBuf) {
-    static SENDER: OnceLock<Sender<ThumbJob>> = OnceLock::new();
-    let sender = SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
+/// The worker's two inboxes: `high` (a fresh copy's own thumbnail) is
+/// always drained first, so a backfill batch queued on `low` never delays
+/// one.
+struct Queue {
+    high: Sender<ThumbJob>,
+    low: Sender<ThumbJob>,
+}
+
+/// The worker thread's inboxes, started on first use.
+fn queue() -> &'static Queue {
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (high_tx, high_rx) = mpsc::channel();
+        let (low_tx, low_rx) = mpsc::channel();
         thread::Builder::new()
             .name("khapun-thumbs".into())
             .spawn(move || {
-                run_queue(rx, generate, |id, result| {
+                run_queue(high_rx, low_rx, generate, |id, result| {
                     // On error the row stays a plain `File` entry; nothing to undo.
                     if let Ok(thumb) = result {
                         crate::commands::thumbnail_ready(id, thumb);
@@ -254,25 +269,74 @@ pub fn enqueue(id: i64, path: PathBuf, media_dir: PathBuf) {
                 })
             })
             .expect("failed to start the thumbnail worker thread");
-        tx
-    });
-    let _ = sender.send(ThumbJob {
+        Queue {
+            high: high_tx,
+            low: low_tx,
+        }
+    })
+}
+
+/// Enqueue a thumbnail job for `id` at normal priority; starts the single
+/// worker thread on first use. Jobs at the same priority run one at a
+/// time, in the order they were enqueued, so pasting many files does not
+/// spawn a thumbnailer process per file.
+pub fn enqueue(id: i64, path: PathBuf, media_dir: PathBuf) {
+    let _ = queue().high.send(ThumbJob {
         id,
         path,
         media_dir,
+        still_pending: None,
     });
 }
 
-/// Process queued jobs one at a time, in the order received, calling
-/// `work` to generate each thumbnail and `on_result` with the outcome.
-/// Split out of [`enqueue`]'s production thread so the draining order is
-/// testable without the OS thumbnailer or a running app.
+/// Enqueue a startup backfill job: runs after every already- or later-
+/// queued normal copy, never ahead of one. `still_pending` is checked
+/// right before generating and skips the job (without calling the OS
+/// thumbnailer) when it returns `false`.
+pub fn enqueue_backfill(
+    id: i64,
+    path: PathBuf,
+    media_dir: PathBuf,
+    still_pending: impl Fn() -> bool + Send + 'static,
+) {
+    let _ = queue().low.send(ThumbJob {
+        id,
+        path,
+        media_dir,
+        still_pending: Some(Box::new(still_pending)),
+    });
+}
+
+/// Process queued jobs one at a time, always preferring `high` over `low`,
+/// calling `work` to generate each thumbnail and `on_result` with the
+/// outcome (skipped jobs call neither). Split out of [`queue`]'s
+/// production thread so the draining order is testable without the OS
+/// thumbnailer or a running app.
 fn run_queue(
-    rx: Receiver<ThumbJob>,
+    high: Receiver<ThumbJob>,
+    low: Receiver<ThumbJob>,
     work: impl Fn(&Path, &Path) -> Result<GeneratedThumb, ThumbError>,
     on_result: impl Fn(i64, Result<GeneratedThumb, ThumbError>),
 ) {
-    for job in rx {
+    loop {
+        let job = match high.recv_timeout(Duration::from_millis(50)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => match low.try_recv() {
+                Ok(job) => job,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => continue,
+            },
+            Err(RecvTimeoutError::Disconnected) => match low.recv() {
+                Ok(job) => job,
+                Err(_) => return, // both senders are gone and drained
+            },
+        };
+        if job
+            .still_pending
+            .as_ref()
+            .is_some_and(|still_pending| !still_pending())
+        {
+            continue;
+        }
         on_result(job.id, work(&job.path, &job.media_dir));
     }
 }
@@ -313,24 +377,104 @@ mod tests {
 
     #[test]
     fn run_queue_processes_jobs_in_the_order_they_were_sent() {
-        let (tx, rx) = mpsc::channel();
+        let (high_tx, high_rx) = mpsc::channel();
+        let (low_tx, low_rx) = mpsc::channel();
         for id in [1, 2, 3] {
-            tx.send(ThumbJob {
-                id,
-                path: PathBuf::new(),
-                media_dir: PathBuf::new(),
-            })
-            .unwrap();
+            high_tx
+                .send(ThumbJob {
+                    id,
+                    path: PathBuf::new(),
+                    media_dir: PathBuf::new(),
+                    still_pending: None,
+                })
+                .unwrap();
         }
-        drop(tx);
+        drop(high_tx);
+        drop(low_tx);
 
         let order = std::sync::Mutex::new(Vec::new());
         run_queue(
-            rx,
+            high_rx,
+            low_rx,
             |_, _| Err(ThumbError::Unsupported),
             |id, _result| order.lock().unwrap().push(id),
         );
         assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn run_queue_prefers_high_priority_jobs_over_low_priority_ones() {
+        let (high_tx, high_rx) = mpsc::channel();
+        let (low_tx, low_rx) = mpsc::channel();
+        // Sent first, but low priority: should still land after the high
+        // priority job in the processing order.
+        low_tx
+            .send(ThumbJob {
+                id: 100,
+                path: PathBuf::new(),
+                media_dir: PathBuf::new(),
+                still_pending: None,
+            })
+            .unwrap();
+        high_tx
+            .send(ThumbJob {
+                id: 1,
+                path: PathBuf::new(),
+                media_dir: PathBuf::new(),
+                still_pending: None,
+            })
+            .unwrap();
+        drop(high_tx);
+        drop(low_tx);
+
+        let order = std::sync::Mutex::new(Vec::new());
+        run_queue(
+            high_rx,
+            low_rx,
+            |_, _| Err(ThumbError::Unsupported),
+            |id, _result| order.lock().unwrap().push(id),
+        );
+        assert_eq!(*order.lock().unwrap(), [1, 100]);
+    }
+
+    #[test]
+    fn run_queue_skips_a_job_whose_entry_was_deleted_meanwhile() {
+        let (high_tx, high_rx) = mpsc::channel();
+        let (low_tx, low_rx) = mpsc::channel();
+        low_tx
+            .send(ThumbJob {
+                id: 1,
+                path: PathBuf::new(),
+                media_dir: PathBuf::new(),
+                // The entry was deleted while this job waited in the queue.
+                still_pending: Some(Box::new(|| false)),
+            })
+            .unwrap();
+        low_tx
+            .send(ThumbJob {
+                id: 2,
+                path: PathBuf::new(),
+                media_dir: PathBuf::new(),
+                still_pending: Some(Box::new(|| true)),
+            })
+            .unwrap();
+        drop(high_tx);
+        drop(low_tx);
+
+        let generated = std::sync::Mutex::new(Vec::new());
+        let results = std::sync::Mutex::new(Vec::new());
+        run_queue(
+            high_rx,
+            low_rx,
+            |_, _| {
+                generated.lock().unwrap().push(());
+                Err(ThumbError::Unsupported)
+            },
+            |id, _result| results.lock().unwrap().push(id),
+        );
+        // Only the still-pending job reaches the OS thumbnailer and reports a result.
+        assert_eq!(generated.lock().unwrap().len(), 1);
+        assert_eq!(*results.lock().unwrap(), [2]);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::thread;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
@@ -350,6 +352,59 @@ fn enqueue_thumbnail_if_needed(store: &Store, entry: &Entry) {
         return;
     };
     thumbs::enqueue(entry.id, path, media_dir.to_path_buf());
+}
+
+/// How long after launch the thumbnail backfill starts: long enough that it
+/// never competes with anything happening right at startup.
+const BACKFILL_DELAY: Duration = Duration::from_secs(5);
+
+/// Entries recorded before thumbnails existed, or an `Image` entry whose
+/// saved file has since vanished from disk (see
+/// `Store::thumbnail_backfill_candidates`), never get one on their own;
+/// enqueue a backfill job for each at low priority, so none of them ever
+/// delays the thumbnail a fresh copy needs. Called once from
+/// `lib.rs::run`, after the store and the thumbnail worker exist. A no-op
+/// if the store has no media directory (tests) or cannot be read.
+pub fn schedule_thumbnail_backfill(app: AppHandle) {
+    thread::Builder::new()
+        .name("khapun-thumb-backfill".into())
+        .spawn(move || {
+            thread::sleep(BACKFILL_DELAY);
+            let state = app.state::<AppState>();
+            let Ok(store) = state.store() else { return };
+            let Some(media_dir) = store.media_dir().map(Path::to_path_buf) else {
+                return;
+            };
+            let Ok(candidates) = store.thumbnail_backfill_candidates() else {
+                return;
+            };
+            drop(store);
+            for candidate in candidates {
+                let app = app.clone();
+                thumbs::enqueue_backfill(
+                    candidate.id,
+                    candidate.path,
+                    media_dir.clone(),
+                    move || still_backfill_candidate(&app, candidate.id, candidate.kind),
+                );
+            }
+        })
+        .expect("failed to start the thumbnail backfill thread");
+}
+
+/// Re-checked by the thumbnail worker right before generating a backfill
+/// job's thumbnail: the entry may have been deleted, or stopped
+/// qualifying as a backfill candidate (recopied as something else, or its
+/// `Image` file restored), while queued behind other jobs.
+fn still_backfill_candidate(app: &AppHandle, id: i64, kind: EntryKind) -> bool {
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store() else {
+        return false;
+    };
+    store
+        .thumbnail_backfill_candidates()
+        .map(|candidates| candidates.iter().any(|c| c.id == id && c.kind == kind))
+        .unwrap_or(false)
 }
 
 #[tauri::command]
