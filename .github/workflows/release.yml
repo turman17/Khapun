@@ -84,6 +84,12 @@ jobs:
 
   build:
     needs: create-release
+    # Updater signing (see RELEASING.md, "Updates"): tauri-action signs the bundles and writes
+    # the `.sig` files and `latest.json` when the key is set. Job env, not a step `if:`, where
+    # `secrets` is not allowed.
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -179,6 +185,17 @@ jobs:
           echo "KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
           echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
 
+      # `createUpdaterArtifacts` fails the build when there is no key to sign with; a fork or a
+      # repo without the secret still gets installers, just no updater artifacts.
+      - name: Turn off updater artifacts without the signing key
+        shell: bash
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; building without updater artifacts"
+            jq '.bundle.createUpdaterArtifacts = false' src-tauri/tauri.conf.json > tauri.conf.tmp
+            mv tauri.conf.tmp src-tauri/tauri.conf.json
+          fi
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -194,7 +211,40 @@ jobs:
           tauriScript: bun tauri
           args: --target ${{ matrix.target }}
           releaseId: ${{ needs.create-release.outputs.release-id }}
+          # Each job adds its platform to the release's `latest.json` (the updater manifest).
+          includeUpdaterJson: true
+          # Windows updates through the NSIS installer (silent, per-user), not the MSI.
+          updaterJsonPreferNsis: true
 
       - name: Remove the temporary signing keychain
         if: always() && runner.os == 'macOS' && env.KEYCHAIN_PATH != ''
         run: security delete-keychain "$KEYCHAIN_PATH" || true
+
+  # The updater endpoint is the published release's `latest.json`; say so when it is missing
+  # (no signing key, or a platform failed) instead of failing the release.
+  check-updater-assets:
+    needs: [create-release, build]
+    if: always() && needs.create-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check latest.json and signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release-id }}
+        run: |
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate --jq '.[].name')
+          echo "$assets"
+          if ! grep -qx 'latest.json' <<< "$assets"; then
+            echo "::warning::latest.json is missing from the release: installed apps will not see this update"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+            --jq '.[] | select(.name == "latest.json") | .id' \
+            | head -n1 \
+            | xargs -I{} gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/{}" \
+            > latest.json
+          for platform in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
+            if ! jq -e --arg p "$platform" '.platforms[$p].signature' latest.json > /dev/null; then
+              echo "::warning::latest.json has no signed entry for $platform"
+            fi
+          done

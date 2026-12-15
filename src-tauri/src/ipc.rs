@@ -30,6 +30,11 @@
 //!   reveal_entry(id)                                (file/image: show in Finder/Explorer)
 //!   media_stats() -> MediaStats
 //!   clear_images()                                  (deletes every image entry's file)
+//!   update_state() -> UpdateState
+//!   check_update() -> UpdateState                   (starts a check, returns at once;
+//!                                                   the outcome arrives as `update-state`)
+//!   install_update()                                (downloads the available update,
+//!                                                   installs it and relaunches Khapun)
 //! Errors: `list_entries`, `security_stats`, `copy_entries` and
 //! `paste_entries` fail with exactly [`HISTORY_LOCKED`] while encrypted rows
 //! cannot be read (key missing or wrong), or exactly [`HISTORY_NEWER`] while
@@ -41,6 +46,9 @@
 //!   `history-changed` (no payload): the list changed, the UI re-queries.
 //!   `settings-changed` (payload: Settings): after every successful
 //!   set_settings, set_encryption, complete_onboarding and tray toggle.
+//!   `update-state` (payload: UpdateState): on every updater state change
+//!   (checks on launch after 10 s and every 6 h while `auto_update` is on,
+//!   manual checks, download progress).
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +57,9 @@ pub const HISTORY_CHANGED: &str = "history-changed";
 
 /// Name of the event emitted with the full `Settings` after they change.
 pub const SETTINGS_CHANGED: &str = "settings-changed";
+
+/// Name of the event emitted with the full `UpdateState` after it changes.
+pub const UPDATE_STATE: &str = "update-state";
 
 /// Error text of commands that cannot read the encrypted history.
 pub const HISTORY_LOCKED: &str = "history-locked";
@@ -162,6 +173,8 @@ pub struct Settings {
     pub ignored_apps: Vec<String>,
     /// Record copies from ignored apps as Secret instead of dropping them.
     pub ignored_as_secret: bool,
+    /// Check GitHub Releases for a newer Khapun on launch and every 6 hours.
+    pub auto_update: bool,
 }
 
 /// Password managers whose copies are ignored by default.
@@ -193,6 +206,7 @@ impl Default for Settings {
             honour_concealed: true,
             ignored_apps: DEFAULT_IGNORED_APPS.map(String::from).to_vec(),
             ignored_as_secret: false,
+            auto_update: true,
         }
     }
 }
@@ -240,6 +254,45 @@ pub enum WindowLabel {
     Favorites,
     Settings,
     Welcome,
+}
+
+/// Where the updater is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateStatus {
+    /// No check has finished yet.
+    #[default]
+    Idle,
+    Checking,
+    /// A newer version is announced; `version`, `notes`, `date` say which.
+    Available,
+    /// `progress` is the percentage downloaded.
+    Downloading,
+    /// Downloaded and verified; installing, then relaunching.
+    Ready,
+    UpToDate,
+    /// `error` says what failed (check, download or install).
+    Error,
+    /// This build has no updater configuration (no public key or endpoint).
+    Unavailable,
+}
+
+/// `update_state()` and the `update-state` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateState {
+    pub status: UpdateStatus,
+    /// The announced version, while one is available (or downloading, or
+    /// failed to install).
+    pub version: Option<String>,
+    /// Release notes of that version.
+    pub notes: Option<String>,
+    /// Release date of that version, RFC 3339.
+    pub date: Option<String>,
+    /// 0-100 while downloading.
+    pub progress: Option<u8>,
+    /// One user-facing line when `status` is `Error`.
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
@@ -413,6 +466,44 @@ mod tests {
         .unwrap();
         assert_eq!(entry.kind, EntryKind::Text);
         assert_eq!(entry.media_url, None);
+    }
+
+    #[test]
+    fn update_state_matches_ts_shape() {
+        let statuses: Vec<UpdateStatus> = serde_json::from_value(json!([
+            "idle",
+            "checking",
+            "available",
+            "downloading",
+            "ready",
+            "upToDate",
+            "error",
+            "unavailable"
+        ]))
+        .unwrap();
+        assert_eq!(statuses.len(), 8);
+        assert_eq!(statuses[5], UpdateStatus::UpToDate);
+        assert_eq!(
+            serde_json::to_value(UpdateState {
+                status: UpdateStatus::Downloading,
+                version: Some("0.1.3".into()),
+                progress: Some(40),
+                ..UpdateState::default()
+            })
+            .unwrap(),
+            json!({
+                "status": "downloading",
+                "version": "0.1.3",
+                "notes": null,
+                "date": null,
+                "progress": 40,
+                "error": null,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Settings::default()).unwrap()["autoUpdate"],
+            json!(true)
+        );
     }
 
     #[test]

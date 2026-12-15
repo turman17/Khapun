@@ -17,6 +17,7 @@ pub mod secrets;
 pub mod settings;
 pub mod store;
 pub mod tray;
+pub mod updater;
 pub mod watcher;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -218,7 +219,8 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
-        ));
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
     builder
@@ -249,6 +251,9 @@ pub fn run() {
             commands::reveal_entry,
             commands::media_stats,
             commands::clear_images,
+            commands::update_state,
+            commands::check_update,
+            commands::install_update,
         ])
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu.
@@ -274,9 +279,11 @@ pub fn run() {
             // Setup runs on the main thread, as AppKit requires.
             #[cfg(target_os = "macos")]
             macos::configure_windows(handle);
+            app.manage(updater::Updates::new(updater::configured(handle)));
             tray::build(handle)?;
             start_watcher(handle, flags);
             start_retention(handle);
+            updater::start_schedule(handle);
             if newer {
                 // Nothing works until the user resets; show History so they
                 // see the panel explaining why instead of an empty tray app.

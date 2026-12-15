@@ -1,7 +1,8 @@
-//! Tray icon and menu: Open History, Open Favorites, Settings…, Welcome tour,
-//! Pause capture, Launch at login, Quit.
+//! Tray icon and menu: (Update to X…,) Open History, Open Favorites,
+//! Settings…, Welcome tour, Pause capture, Launch at login, Quit.
 
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 use tauri::{
     image::Image,
@@ -13,7 +14,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 use crate::commands::{self, AppState};
 use crate::ipc::WindowLabel;
-use crate::{show_window, FAVORITES_WINDOW, HISTORY_WINDOW};
+use crate::{show_window, updater, FAVORITES_WINDOW, HISTORY_WINDOW};
 
 const TRAY_ID: &str = "main";
 
@@ -22,6 +23,40 @@ struct PauseItem(CheckMenuItem<Wry>);
 
 /// The "Launch at login" item, kept so Settings can update it.
 struct LaunchItem(CheckMenuItem<Wry>);
+
+/// The "Update to X…" item and its separator, at the top of the menu only
+/// while an update is available (menu items cannot be hidden).
+struct UpdateItem {
+    menu: Menu<Wry>,
+    item: MenuItem<Wry>,
+    separator: PredefinedMenuItem<Wry>,
+    shown: Mutex<bool>,
+}
+
+/// Show "Update to `version`…" at the top of the menu, or remove it (`None`).
+pub fn set_update(app: &AppHandle, version: Option<&str>) {
+    let Some(update) = app.try_state::<UpdateItem>() else {
+        return;
+    };
+    let mut shown = update.shown.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(version) = version {
+        let _ = update.item.set_text(format!("Update to {version}…"));
+    }
+    match (version.is_some(), *shown) {
+        (true, false) => {
+            *shown = update
+                .menu
+                .insert_items(&[&update.item, &update.separator], 0)
+                .is_ok();
+        }
+        (false, true) => {
+            let _ = update.menu.remove(&update.item);
+            let _ = update.menu.remove(&update.separator);
+            *shown = false;
+        }
+        _ => {}
+    }
+}
 
 /// Reflect the launch-at-login state changed from Settings.
 pub fn set_launch_at_login(app: &AppHandle, enabled: bool) {
@@ -118,6 +153,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    app.manage(UpdateItem {
+        menu: menu.clone(),
+        item: MenuItem::with_id(app, "install-update", "Update…", true, None::<&str>)?,
+        separator: PredefinedMenuItem::separator(app)?,
+        shown: Mutex::new(false),
+    });
     app.manage(PauseItem(pause.clone()));
     app.manage(LaunchItem(launch_at_login.clone()));
 
@@ -134,6 +175,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| match event.id().as_ref() {
+            "install-update" => {
+                if let Err(err) = updater::install(app) {
+                    eprintln!("khapun: update not installed: {err}");
+                }
+            }
             "open-history" => show_window(app, HISTORY_WINDOW),
             "open-favorites" => show_window(app, FAVORITES_WINDOW),
             "open-settings" => commands::open(app, WindowLabel::Settings),

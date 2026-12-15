@@ -12,14 +12,15 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::crypto::Cipher;
 use crate::ipc::{
     Entry, EntryKind, ListQuery, MediaStats, MoveDirection, PasteOutcome, PermissionKind,
-    PermissionStatus, SecurityStats, Separator, Settings, WindowLabel, HISTORY_CHANGED,
-    SETTINGS_CHANGED,
+    PermissionStatus, SecurityStats, Separator, Settings, UpdateState, WindowLabel,
+    HISTORY_CHANGED, SETTINGS_CHANGED,
 };
 use crate::paste::{
     self, ArboardClipboard, Clipboard, EnigoKeystrokes, Keystrokes, PasteError, Written,
 };
 use crate::secrets::{new_secret_key, secret_key, SecretError, SecretStore};
 use crate::store::{Store, StoreError};
+use crate::updater::{self, Updates};
 use crate::watcher::{NewClip, WatcherConfig, WatcherFlags};
 use crate::{
     hotkeys, permissions, settings, show_window, tray, FAVORITES_WINDOW, HISTORY_WINDOW,
@@ -999,6 +1000,21 @@ pub fn open(app: &AppHandle, label: WindowLabel) {
 #[tauri::command]
 pub fn open_window(app: AppHandle, label: WindowLabel) {
     open(&app, label);
+}
+
+#[tauri::command]
+pub fn update_state(updates: State<'_, Updates>) -> UpdateState {
+    updates.state()
+}
+
+#[tauri::command]
+pub fn check_update(app: AppHandle) -> UpdateState {
+    updater::check(&app)
+}
+
+#[tauri::command]
+pub fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install(&app)
 }
 
 #[cfg(test)]

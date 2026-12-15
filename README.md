@@ -81,6 +81,10 @@ Hand-tested on macOS. Windows and Linux currently only compile and pass CI as of
 
 Homebrew on macOS: `brew install --cask turman17/tap/khapun`, then the same `xattr` line.
 
+### Updates
+
+From 0.1.3 on, Khapun checks GitHub Releases 10 seconds after launch and every 6 hours (Settings › General › "Check for updates automatically"; Settings › About has "Check for updates"). When a newer version exists, the tray shows "Update to <version>…" and History shows a toast once; Install downloads the signed update, replaces the app and relaunches it. The check fetches one file, `latest.json`, from GitHub and sends nothing about you. Homebrew users can keep using `brew upgrade`; `.deb` installs are told to download the new package; the AppImage updates itself. 0.1.2 and older have no updater: install 0.1.3 by hand once. On macOS, if Khapun is in a folder you cannot write to, the update asks for an administrator password.
+
 Linux on Wayland: global hotkeys and synthesized paste depend on the compositor. Where unavailable, open Khapun from the tray and it copies the joined text for you to paste with Ctrl+V. X11 works fully.
 
 ### Build from source
