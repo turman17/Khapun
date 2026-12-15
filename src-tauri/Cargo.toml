@@ -1,6 +1,6 @@
 [package]
 name = "khapun"
-version = "0.1.4"
+version = "0.1.5"
 description = "Multi-paste clipboard manager"
 edition = "2021"
 rust-version = "1.82"
