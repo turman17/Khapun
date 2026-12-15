@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- Self-update: Khapun checks GitHub Releases on launch and every 6 hours; "Update to X…" in the tray and Install with progress in Settings › About; a toggle in Settings › General.
+- Image files copied in Finder or Explorer (png, jpg, gif, webp, bmp, tiff) become image entries with thumbnails; pasting gives both the file and the picture.
+- A banner in History and Favorites when macOS Accessibility is missing, with a Grant button that triggers the system prompt.
+
+### Fixed
+- No Dock icon: Khapun runs as a menu bar app (LSUIElement).
+- "Grant Accessibility" opens the macOS dialog that adds Khapun to the list, not only the settings pane.
+
 ## [0.1.2] - 2026-12-15
 
 ### Fixed
