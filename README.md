@@ -14,11 +14,11 @@
   [![Platforms](https://img.shields.io/badge/platforms-macOS%2013%2B%20%C2%B7%20Windows%2010%2B%20%C2%B7%20Ubuntu%2022.04%2B-lightgrey)](#install)
 
   **Download:**
-  [macOS (Apple silicon)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.3_aarch64.dmg) ·
-  [macOS (Intel)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.3_x64.dmg) ·
-  [Windows](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.3_x64-setup.exe) ·
-  [Linux (AppImage)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.3_amd64.AppImage) ·
-  [Linux (.deb)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.3_amd64.deb) ·
+  [macOS (Apple silicon)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.4_aarch64.dmg) ·
+  [macOS (Intel)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.4_x64.dmg) ·
+  [Windows](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.4_x64-setup.exe) ·
+  [Linux (AppImage)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.4_amd64.AppImage) ·
+  [Linux (.deb)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.4_amd64.deb) ·
   [All releases](https://github.com/turman17/Khapun/releases/latest)
 
 </div>
