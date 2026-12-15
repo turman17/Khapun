@@ -7,8 +7,8 @@
 
   хапун, the Ukrainian spirit that grabs what you copy.
 
-  [![Release](https://img.shields.io/github/v/release/turman17/Khapun)](https://github.com/turman17/Khapun/releases/latest)
-  [![Downloads](https://img.shields.io/github/downloads/turman17/Khapun/total?label=downloads)](https://github.com/turman17/Khapun/releases)
+  [![Release](https://img.shields.io/github/v/release/turman17/Khapun?cacheSeconds=300)](https://github.com/turman17/Khapun/releases/latest)
+  [![Downloads](https://img.shields.io/github/downloads/turman17/Khapun/total?label=downloads&cacheSeconds=300)](https://github.com/turman17/Khapun/releases)
   [![CI](https://img.shields.io/github/actions/workflow/status/turman17/Khapun/ci.yml?branch=main)](https://github.com/turman17/Khapun/actions/workflows/ci.yml)
   [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
   [![Platforms](https://img.shields.io/badge/platforms-macOS%2013%2B%20%C2%B7%20Windows%2010%2B%20%C2%B7%20Ubuntu%2022.04%2B-lightgrey)](#install)
@@ -20,6 +20,8 @@
   [Linux (AppImage)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.5_amd64.AppImage) ·
   [Linux (.deb)](https://github.com/turman17/Khapun/releases/latest/download/Khapun_0.1.5_amd64.deb) ·
   [All releases](https://github.com/turman17/Khapun/releases/latest)
+
+  Latest: **v0.1.5** · [what's new](CHANGELOG.md)
 
 </div>
 

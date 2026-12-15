@@ -66,6 +66,7 @@ perl -0pi -e "s/(name = \"khapun\"\nversion = )\"[^\"]*\"/\$1\"$version\"/" src-
 perl -0pi -e "s/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$version] - $today\n/m" CHANGELOG.md
 # README download links name the asset version.
 perl -0pi -e "s/Khapun_\\d+\\.\\d+\\.\\d+_/Khapun_${version}_/g" README.md
+perl -0pi -e "s/Latest: \\*\\*v[0-9.]+\\*\\*/Latest: **v${version}**/" README.md
 
 for f in package.json src-tauri/tauri.conf.json; do
   grep -q "\"version\": \"$version\"" "$f" || { echo "error: failed to stamp $f" >&2; exit 1; }
