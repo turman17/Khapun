@@ -19,7 +19,7 @@ use crate::ipc::{Entry, EntryKind, ListQuery, MoveDirection};
 /// Default number of entries shown in (and kept by) History.
 pub const HISTORY_CAP: usize = 500;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// RFC 3339 in UTC with fixed-width nanoseconds, so text order equals time order.
 const TIMESTAMP: &[FormatItem<'static>] =
@@ -225,6 +225,14 @@ impl Store {
                  UPDATE schema_version SET version = 4;",
             )?;
         }
+        let version: i64 =
+            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if version == 4 {
+            conn.execute_batch(
+                "ALTER TABLE entries ADD COLUMN source_path TEXT NULL;
+                 UPDATE schema_version SET version = 5;",
+            )?;
+        }
 
         let latest: Option<String> =
             conn.query_row("SELECT MAX(last_used_at) FROM entries", [], |r| r.get(0))?;
@@ -246,11 +254,13 @@ impl Store {
     pub fn media_dir(&self) -> Option<&Path> {
         self.media_dir.as_deref()
     }
+    /// The file Reveal should show: the original file an `Image` entry was
+    /// copied from, when known, else its stored PNG.
     pub fn image_path(&self, id: i64) -> Result<PathBuf> {
         let value: Option<String> = self
             .conn
             .query_row(
-                "SELECT media_path FROM entries WHERE id = ?1 AND kind = 'image'",
+                "SELECT COALESCE(source_path, media_path) FROM entries WHERE id = ?1 AND kind = 'image'",
                 [id],
                 |r| r.get(0),
             )
@@ -259,7 +269,26 @@ impl Store {
         value.map(PathBuf::from).ok_or(StoreError::NotFound(id))
     }
 
+    /// The original file an `Image` entry was copied from, so pasting can
+    /// write both it and the bitmap; `None` for a clipboard bitmap copy
+    /// (e.g. a screenshot) or any other kind.
+    pub fn source_path(&self, id: i64) -> Result<Option<PathBuf>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT source_path FROM entries WHERE id = ?1 AND kind = 'image'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(value.map(PathBuf::from))
+    }
+
     /// Record image metadata while the PNG stays in the media directory.
+    /// `source_path` is the original file for a Finder/Explorer image-file
+    /// copy (`None` for a clipboard bitmap copy such as a screenshot); its
+    /// file name becomes the label instead of the usual "Image WxH".
     pub fn record_image(
         &mut self,
         hash: &str,
@@ -267,15 +296,20 @@ impl Store {
         width: u32,
         height: u32,
         source_app: Option<&str>,
+        source_path: Option<&Path>,
     ) -> Result<Entry> {
         self.ensure_unlocked()?;
         let now = self.next_stamp()?;
         let row_hash = format!("image:{hash}");
-        let auto_label = auto_image_label(source_app, width, height)?;
+        let auto_label = match source_path.and_then(|p| p.file_name()) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => auto_image_label(source_app, width, height)?,
+        };
         let enc = i64::from(self.cipher.is_some());
         // Image rows have no text; '' is stored like any content (encrypted
         // when the history is) so every row with `enc = 1` decrypts.
         let content = self.encrypt_field("");
+        let source_path_value = source_path.map(|p| p.to_string_lossy().into_owned());
         let existing: Option<i64> = self
             .conn
             .query_row(
@@ -285,19 +319,30 @@ impl Store {
             )
             .optional()?;
         let id = if let Some(id) = existing {
-            let old_path: Option<String> = self
-                .conn
-                .query_row("SELECT media_path FROM entries WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .flatten();
+            let (old_media_path, old_source_path): (Option<String>, Option<String>) =
+                self.conn.query_row(
+                    "SELECT media_path, source_path FROM entries WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            // Auto for a plain clipboard image, or when the label is still
+            // exactly the file name it was given last time (an image file's
+            // label can be told apart from a custom one only that way).
+            let previous_file_name = old_source_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .map(|name| name.to_string_lossy().into_owned());
             let label = match self.get(id)?.label {
-                Some(label) if !is_auto_image_label(&label) => label,
+                Some(label)
+                    if !is_auto_image_label(&label)
+                        && Some(&label) != previous_file_name.as_ref() =>
+                {
+                    label
+                }
                 _ => auto_label,
             };
-            self.conn.execute("UPDATE entries SET content = ?1, label = ?2, last_used_at = ?3, source_app = ?4, enc = ?5, kind = 'image', media_path = ?6, width = ?7, height = ?8 WHERE id = ?9", params![content, self.encrypt_field(&label), now, source_app, enc, path.to_string_lossy(), width, height, id])?;
-            if let (Some(old), Some(dir)) = (old_path, self.media_dir.as_deref()) {
+            self.conn.execute("UPDATE entries SET content = ?1, label = ?2, last_used_at = ?3, source_app = ?4, enc = ?5, kind = 'image', media_path = ?6, width = ?7, height = ?8, source_path = ?9 WHERE id = ?10", params![content, self.encrypt_field(&label), now, source_app, enc, path.to_string_lossy(), width, height, source_path_value, id])?;
+            if let (Some(old), Some(dir)) = (old_media_path, self.media_dir.as_deref()) {
                 let old = PathBuf::from(old);
                 if old != path && old.starts_with(dir) {
                     let _ = std::fs::remove_file(old);
@@ -305,7 +350,7 @@ impl Store {
             }
             id
         } else {
-            self.conn.execute("INSERT INTO entries (content, content_hash, created_at, last_used_at, label, source_app, enc, kind, media_path, width, height) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'image', ?7, ?8, ?9)", params![content, row_hash, now, self.encrypt_field(&auto_label), source_app, enc, path.to_string_lossy(), width, height])?;
+            self.conn.execute("INSERT INTO entries (content, content_hash, created_at, last_used_at, label, source_app, enc, kind, media_path, width, height, source_path) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'image', ?7, ?8, ?9, ?10)", params![content, row_hash, now, self.encrypt_field(&auto_label), source_app, enc, path.to_string_lossy(), width, height, source_path_value])?;
             self.conn.last_insert_rowid()
         };
         self.get(id)
@@ -991,7 +1036,7 @@ fn create_entries_table(conn: &Connection) -> rusqlite::Result<()> {
              source_app TEXT NULL,
              enc INTEGER NOT NULL DEFAULT 0,
              kind TEXT NOT NULL DEFAULT 'text', media_path TEXT NULL,
-             width INTEGER NULL, height INTEGER NULL
+             width INTEGER NULL, height INTEGER NULL, source_path TEXT NULL
          );
          CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used_at);",
     )

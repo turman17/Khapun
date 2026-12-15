@@ -1,12 +1,36 @@
 //! Classify clipboard text as a single URL, a list of existing files, or text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classification {
     Text,
     Link(String),
     File(Vec<PathBuf>),
+    /// Every path has an image extension: one `Image` entry per file rather
+    /// than a single `File` entry with the joined paths.
+    ImageFiles(Vec<PathBuf>),
+}
+
+/// Extensions the `image` crate may be able to decode, plus HEIC/HEIF (which
+/// it cannot: those fall back to a `File` entry when decoding fails).
+const IMAGE_EXTENSIONS: [&str; 10] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif",
+];
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+}
+
+/// `File(paths)`, or `ImageFiles(paths)` when every path has an image extension.
+pub fn classify_paths(paths: Vec<PathBuf>) -> Classification {
+    if !paths.is_empty() && paths.iter().all(|p| is_image_path(p)) {
+        Classification::ImageFiles(paths)
+    } else {
+        Classification::File(paths)
+    }
 }
 
 pub fn classify(text: &str) -> Classification {
@@ -18,7 +42,7 @@ pub fn classify(text: &str) -> Classification {
     if !lines.is_empty() {
         let paths: Option<Vec<_>> = lines.iter().map(|line| parse_existing_path(line)).collect();
         if let Some(paths) = paths {
-            return Classification::File(paths);
+            return classify_paths(paths);
         }
     }
     Classification::Text
@@ -114,6 +138,30 @@ mod tests {
         assert!(matches!(classify(&input), Classification::File(paths) if paths.len() == 2));
         assert_eq!(classify("relative/path"), Classification::Text);
         assert_eq!(classify("/path/that/does/not/exist"), Classification::Text);
+    }
+
+    #[test]
+    fn classify_paths_detects_all_image_extensions_case_insensitively() {
+        let images = vec![PathBuf::from("/a/one.JPG"), PathBuf::from("/b/two.png")];
+        assert_eq!(
+            classify_paths(images.clone()),
+            Classification::ImageFiles(images)
+        );
+        assert_eq!(
+            classify_paths(vec![
+                PathBuf::from("/a/one.png"),
+                PathBuf::from("/b/two.txt")
+            ]),
+            Classification::File(vec![
+                PathBuf::from("/a/one.png"),
+                PathBuf::from("/b/two.txt")
+            ])
+        );
+        assert_eq!(classify_paths(vec![]), Classification::File(vec![]));
+        assert_eq!(
+            classify_paths(vec![PathBuf::from("/a/photo.heic")]),
+            Classification::ImageFiles(vec![PathBuf::from("/a/photo.heic")])
+        );
     }
 
     #[cfg(not(target_os = "windows"))]

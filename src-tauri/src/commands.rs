@@ -105,18 +105,25 @@ fn joined_text(
     Ok(paste::join(&texts, separator))
 }
 
+/// Each entry paired with the original file its image was copied from (an
+/// image-file entry), so [`paste::plan`] can write both it and the bitmap.
 fn planned_entries(
     store: &Store,
     secrets: &dyn SecretStore,
     ids: &[i64],
-) -> Result<Vec<Entry>, String> {
+) -> Result<Vec<(Entry, Option<PathBuf>)>, String> {
     ids.iter()
         .map(|id| {
             let mut entry = store.get(*id).map_err(to_ipc)?;
             if entry.is_secret {
                 entry.content = entry_text(store, secrets, *id)?;
             }
-            Ok(entry)
+            let source_path = if entry.kind == EntryKind::Image {
+                store.source_path(*id).map_err(to_ipc)?
+            } else {
+                None
+            };
+            Ok((entry, source_path))
         })
         .collect()
 }
@@ -276,6 +283,7 @@ pub fn record_copy(
             saved.width,
             saved.height,
             new.source_app.as_deref(),
+            new.source_path.as_deref(),
         ) {
             let _ = std::fs::remove_file(&saved.path);
             return Err(to_ipc(err));
@@ -1192,6 +1200,7 @@ mod tests {
             image: None,
             source_app: Some("Bitwarden".into()),
             as_secret,
+            source_path: None,
         }
     }
 
@@ -1312,7 +1321,7 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let secrets = InMemorySecretStore::default();
         let id = store
-            .record_image("hash", Path::new("/tmp/x.png"), 1, 1, None)
+            .record_image("hash", Path::new("/tmp/x.png"), 1, 1, None, None)
             .unwrap()
             .id;
         assert!(make_secret(&mut store, &secrets, id).is_err());
@@ -1338,6 +1347,7 @@ mod tests {
             }),
             source_app: Some("Preview".into()),
             as_secret: false,
+            source_path: None,
         };
         let saved = save_image(&dir, &new).unwrap();
         record_copy(&mut store, &secrets, new, saved, 10).unwrap();

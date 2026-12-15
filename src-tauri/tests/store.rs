@@ -493,7 +493,7 @@ fn migrates_version_two_database_to_encryption_column() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert_eq!(enc_default, "0");
     drop(conn);
     std::fs::remove_file(path).unwrap();
@@ -509,7 +509,7 @@ fn image_rows_keep_metadata_and_delete_png_on_eviction_and_clear() {
     let first_path = dir.join("first.png");
     std::fs::write(&first_path, b"png").unwrap();
     let first = store
-        .record_image("first-hash", &first_path, 12, 8, None)
+        .record_image("first-hash", &first_path, 12, 8, None, None)
         .unwrap();
     assert_eq!(first.kind, khapun_lib::ipc::EntryKind::Image);
     assert_eq!((first.width, first.height), (Some(12), Some(8)));
@@ -518,7 +518,7 @@ fn image_rows_keep_metadata_and_delete_png_on_eviction_and_clear() {
     let second_path = dir.join("second.png");
     std::fs::write(&second_path, b"png").unwrap();
     store
-        .record_image("second-hash", &second_path, 4, 3, Some("Screenshot"))
+        .record_image("second-hash", &second_path, 4, 3, Some("Screenshot"), None)
         .unwrap();
     store.evict(1).unwrap();
     assert!(!first_path.exists());
@@ -702,6 +702,7 @@ fn image_rows_round_trip_with_encryption_on() {
             3,
             2,
             Some("Preview"),
+            None,
         )
         .unwrap();
     assert_eq!(image.label.as_deref(), Some("Image 3×2"));
@@ -764,22 +765,63 @@ fn recopied_image_keeps_a_user_label_but_refreshes_an_automatic_one() {
     let mut store = Store::open_in_memory().unwrap();
     let path = std::path::Path::new("/tmp/a.png");
     let entry = store
-        .record_image("same", path, 2, 2, Some("Preview"))
+        .record_image("same", path, 2, 2, Some("Preview"), None)
         .unwrap();
     store.set_label(entry.id, Some("Logo final")).unwrap();
     let again = store
-        .record_image("same", path, 2, 2, Some("Preview"))
+        .record_image("same", path, 2, 2, Some("Preview"), None)
         .unwrap();
     assert_eq!(again.label.as_deref(), Some("Logo final"));
 
     let other = store
-        .record_image("other", path, 5, 6, Some("Preview"))
+        .record_image("other", path, 5, 6, Some("Preview"), None)
         .unwrap();
     let again = store
-        .record_image("other", path, 5, 6, Some("Screenshot"))
+        .record_image("other", path, 5, 6, Some("Screenshot"), None)
         .unwrap();
     assert_eq!(again.id, other.id);
     assert!(again.label.unwrap().starts_with("Screenshot "));
+}
+
+#[test]
+fn image_file_copy_records_source_path_and_file_name_label() {
+    let mut store = Store::open_in_memory().unwrap();
+    let media_path = std::path::Path::new("/tmp/media/1.png");
+    let source = std::path::Path::new("/Users/x/Downloads/vacation.jpg");
+    let entry = store
+        .record_image("file-hash", media_path, 4, 3, None, Some(source))
+        .unwrap();
+    assert_eq!(entry.label.as_deref(), Some("vacation.jpg"));
+    // Reveal prefers the original file over the stored PNG.
+    assert_eq!(store.image_path(entry.id).unwrap(), source);
+}
+
+#[test]
+fn recopying_the_same_image_file_bumps_the_entry_instead_of_duplicating() {
+    let mut store = Store::open_in_memory().unwrap();
+    let media_path = std::path::Path::new("/tmp/media/1.png");
+    let source = std::path::Path::new("/Users/x/Downloads/vacation.jpg");
+    let first = store
+        .record_image("file-hash", media_path, 4, 3, None, Some(source))
+        .unwrap();
+    store.record("between").unwrap();
+    let again = store
+        .record_image("file-hash", media_path, 4, 3, None, Some(source))
+        .unwrap();
+
+    assert_eq!(again.id, first.id);
+    assert_eq!(contents(&store, &history("")).len(), 2);
+    assert_eq!(contents(&store, &history(""))[0], "");
+}
+
+#[test]
+fn image_file_without_source_path_falls_back_to_the_stored_png() {
+    let mut store = Store::open_in_memory().unwrap();
+    let media_path = std::path::Path::new("/tmp/media/2.png");
+    let entry = store
+        .record_image("bitmap-hash", media_path, 1, 1, Some("Preview"), None)
+        .unwrap();
+    assert_eq!(store.image_path(entry.id).unwrap(), media_path);
 }
 
 #[test]
