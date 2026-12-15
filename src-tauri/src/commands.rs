@@ -528,10 +528,14 @@ fn hide_windows(app: &AppHandle) -> Vec<&'static str> {
             let _ = window.hide();
         }
     }
-    // Hiding a window alone leaves macOS focus on some other app (often
-    // Finder); hiding the app hands it back to the one we were opened over.
+    // The panels never activate Khapun, so ordering them out returns focus
+    // to the app underneath. If Khapun is active anyway (Settings had focus),
+    // hiding a window alone leaves focus on some other app (often Finder);
+    // hiding the app hands it back to the one we were opened over.
     #[cfg(target_os = "macos")]
-    let _ = app.hide();
+    if crate::macos::is_active() {
+        let _ = app.hide();
+    }
     hidden
 }
 
