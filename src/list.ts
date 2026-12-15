@@ -97,6 +97,41 @@ export function imageLabel(entry: Entry): string {
   return entry.width && entry.height ? `Image ${entry.width}×${entry.height}` : "Image";
 }
 
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "m4v", "avi", "mkv", "webm", "wmv", "flv", "mpg", "mpeg", "3gp"]);
+const DOCUMENT_EXTENSIONS = new Set([
+  "doc",
+  "docx",
+  "rtf",
+  "odt",
+  "pages",
+  "txt",
+  "md",
+  "key",
+  "ppt",
+  "pptx",
+  "odp",
+  "xls",
+  "xlsx",
+  "numbers",
+  "csv",
+]);
+
+/** A `File` entry's Information "Kind" row: "Video" / "PDF" / "Document" by the
+ * first path's extension, else "File". `content` is one path per line. */
+export function fileKindLabel(content: string): string {
+  const firstLine = content
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line !== "");
+  if (!firstLine) return "File";
+  const name = firstLine.split(/[/\\]/).pop() ?? firstLine;
+  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase();
+  if (ext === "pdf") return "PDF";
+  if (ext && VIDEO_EXTENSIONS.has(ext)) return "Video";
+  if (ext && DOCUMENT_EXTENSIONS.has(ext)) return "Document";
+  return "File";
+}
+
 /** The host of a link entry's URL, or null if it doesn't parse as one. */
 export function linkHost(url: string): string | null {
   try {
@@ -530,7 +565,8 @@ export function mountList(cfg: ListConfig): ListView {
     const heading = el("h2", "section-title");
     const rowsOut: InfoRow[] = [];
     const isImage = !multi && first.kind === "image";
-    mediaPreview.hidden = !isImage;
+    const hasFileThumb = !multi && first.kind === "file" && Boolean(first.mediaUrl);
+    mediaPreview.hidden = !(isImage || hasFileThumb);
     previewText.hidden = isImage;
     if (multi) {
       const text = joinTexts(
@@ -556,18 +592,19 @@ export function mountList(cfg: ListConfig): ListView {
         tools.push(open);
       }
       previewHead.replaceChildren(heading, ...tools);
-      if (isImage) {
+      if (isImage || hasFileThumb) {
         mediaPreview.replaceChildren();
         const img = el("img", "media-image");
         img.src = first.mediaUrl ?? "";
         img.alt = first.label ?? "";
         mediaPreview.append(img);
-        if (first.width && first.height) mediaPreview.append(el("p", "media-caption", `${first.width}×${first.height} px`));
-      } else {
-        previewText.textContent = first.isSecret ? MASK : first.content;
+        if (isImage && first.width && first.height) mediaPreview.append(el("p", "media-caption", `${first.width}×${first.height} px`));
       }
+      // The path list stays visible under a File entry's thumbnail, unlike an image entry's empty content.
+      if (!isImage) previewText.textContent = first.isSecret ? MASK : first.content;
       if (first.sourceApp) rowsOut.push({ label: "Source", value: first.sourceApp });
       rowsOut.push({ label: "Type", value: first.isSecret ? "Secret text" : TYPE_LABELS[first.kind] });
+      if (first.kind === "file") rowsOut.push({ label: "Kind", value: fileKindLabel(first.content) });
       if (first.kind === "text" && !first.isSecret) {
         const stats = textStats(first.content);
         rowsOut.push({ label: "Characters", value: String(stats.characters) });
@@ -589,7 +626,7 @@ export function mountList(cfg: ListConfig): ListView {
     row.setAttribute("role", "option");
     const icon = kindIcon(entry, Boolean(cfg.heading));
     let glyph: HTMLElement;
-    if (entry.kind === "image" && entry.mediaUrl) {
+    if ((entry.kind === "image" || entry.kind === "file") && entry.mediaUrl) {
       const thumb = el("img", "glyph thumb");
       thumb.src = entry.mediaUrl;
       thumb.alt = "";

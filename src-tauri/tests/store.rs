@@ -1,4 +1,4 @@
-use khapun_lib::ipc::{ListQuery, MoveDirection};
+use khapun_lib::ipc::{EntryKind, ListQuery, MoveDirection};
 use khapun_lib::store::{Evicted, Store, StoreError, HISTORY_CAP};
 
 fn history(filter: &str) -> ListQuery {
@@ -838,4 +838,41 @@ fn screenshot_tools_are_recognised_by_name() {
     }
     assert!(!is_screenshot_source(Some("Safari")));
     assert_eq!(is_screenshot_source(None), cfg!(target_os = "macos"));
+}
+
+#[test]
+fn set_thumbnail_fills_in_media_fields_on_a_file_row_and_is_cleaned_up_on_delete() {
+    let dir = std::env::temp_dir().join(format!(
+        "khapun-thumb-store-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.set_media_dir(&dir);
+    let id = store
+        .record_typed_with_source_app("/tmp/video.mov", None, EntryKind::File)
+        .unwrap()
+        .id;
+    let thumb_path = dir.join("thumb.png");
+    std::fs::write(&thumb_path, b"fake png bytes").unwrap();
+
+    let entry = store.set_thumbnail(id, &thumb_path, 64, 36).unwrap();
+    assert_eq!(entry.width, Some(64));
+    assert_eq!(entry.height, Some(36));
+    assert!(entry.media_url.is_some());
+    assert_eq!(entry.kind, EntryKind::File);
+
+    store.delete(id).unwrap();
+    assert!(!thumb_path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn set_thumbnail_on_a_missing_row_is_not_found() {
+    let mut store = Store::open_in_memory().unwrap();
+    let err = store
+        .set_thumbnail(999, std::path::Path::new("/tmp/x.png"), 1, 1)
+        .unwrap_err();
+    assert_eq!(err.to_string(), StoreError::NotFound(999).to_string());
 }

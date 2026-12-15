@@ -360,6 +360,30 @@ impl Store {
         self.delete_where("kind = 'image'", &[])
     }
 
+    /// Record a thumbnail generated off-thread for a `File` entry (see
+    /// `thumbs.rs`): unlike [`Store::record_image`], the row's own kind
+    /// stays `file`; `media_path`/`width`/`height` just go from empty to
+    /// filled in. Deleting the row deletes the thumbnail the same way as an
+    /// image's own file ([`Store::delete_where`] does not look at `kind`).
+    /// `NotFound` if the row is gone or was recopied as something other
+    /// than a file meanwhile; the caller then simply does not emit
+    /// `history-changed`.
+    pub fn set_thumbnail(
+        &mut self,
+        id: i64,
+        path: &Path,
+        width: u32,
+        height: u32,
+    ) -> Result<Entry> {
+        self.ensure_unlocked()?;
+        self.update_one(
+            "UPDATE entries SET media_path = ?1, width = ?2, height = ?3 WHERE id = ?4 AND kind = 'file'",
+            params![path.to_string_lossy(), width, height, id],
+            id,
+        )?;
+        self.get(id)
+    }
+
     /// Change how many entries [`Store::list`] returns for History.
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
