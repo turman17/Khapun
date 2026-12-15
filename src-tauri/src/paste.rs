@@ -212,7 +212,7 @@ impl Clipboard for ArboardClipboard {
                 wide.len() * 2,
             );
             let _ = GlobalUnlock(hdrop);
-            SetClipboardData(CF_HDROP.0 as u32, HANDLE(hdrop.0))
+            SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0)))
                 .map_err(|_| PasteError::Clipboard)?;
 
             let hdib = GlobalAlloc(GMEM_MOVEABLE, dib.len()).map_err(|_| PasteError::Clipboard)?;
@@ -222,7 +222,8 @@ impl Clipboard for ArboardClipboard {
             }
             std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr.cast::<u8>(), dib.len());
             let _ = GlobalUnlock(hdib);
-            SetClipboardData(CF_DIB.0 as u32, HANDLE(hdib.0)).map_err(|_| PasteError::Clipboard)?;
+            SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hdib.0)))
+                .map_err(|_| PasteError::Clipboard)?;
         }
         Ok(())
     }
