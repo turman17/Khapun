@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import type { Entry } from "./ipc";
+import type { Entry, PermissionStatus } from "./ipc";
 import {
+  ACCESSIBILITY_HINT,
   circled,
   clipboardStatus,
   copiedLabel,
   dayLabel,
+  footerStatus,
   groupByDay,
   imageLabel,
   joinTexts,
@@ -15,6 +17,7 @@ import {
   multiPreviewLine,
   parseSeparator,
   preview,
+  showAccessibilityBanner,
   textStats,
 } from "./list";
 
@@ -180,4 +183,27 @@ test("clipboardStatus switches to the in-order paste hint when images are ticked
   expect(clipboardStatus(3, true, 1)).toBe("3 entries, 1 image · Enter pastes in order");
   expect(clipboardStatus(4, true, 2)).toBe("4 entries, 2 images · Enter pastes in order");
   expect(clipboardStatus(1, false, 1)).toBe("1 entry, 1 image · Enter pastes in order");
+});
+
+const permission = (over: Partial<PermissionStatus>): PermissionStatus => ({
+  kind: "accessibility",
+  state: "granted",
+  detail: "",
+  ...over,
+});
+
+test("showAccessibilityBanner: macOS only, and only while Accessibility is not granted", () => {
+  const denied = [permission({ state: "notGranted" }), permission({ kind: "keychain", state: "granted" })];
+  const granted = [permission({ state: "granted" }), permission({ kind: "keychain", state: "notGranted" })];
+  expect(showAccessibilityBanner(true, denied)).toBe(true);
+  expect(showAccessibilityBanner(false, denied)).toBe(false);
+  expect(showAccessibilityBanner(true, granted)).toBe(false);
+  expect(showAccessibilityBanner(true, [])).toBe(false);
+});
+
+test("footerStatus: the Accessibility hint overrides the clipboard status while the banner is shown", () => {
+  expect(footerStatus(0, true, 0, true)).toBe(ACCESSIBILITY_HINT);
+  expect(footerStatus(2, true, 0, true)).toBe(ACCESSIBILITY_HINT);
+  expect(footerStatus(0, true, 0, false)).toBe(clipboardStatus(0, true, 0));
+  expect(footerStatus(2, true, 1, false)).toBe(clipboardStatus(2, true, 1));
 });
