@@ -6,6 +6,12 @@
   grid-template-rows: var(--bar) auto minmax(0, 1fr) var(--bar);
 }
 
+/* Fixed rows, so a hidden banner does not shift the list into its place. */
+#app > .topbar { grid-row: 1; }
+#app > .ax-banner { grid-row: 2; }
+#app > .panes { grid-row: 3; }
+#app > .footer { grid-row: 4; }
+
 /* ---- filter bar ---- */
 
 .topbar {
