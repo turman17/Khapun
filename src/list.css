@@ -332,11 +332,13 @@
 
 .media-preview {
   display: flex;
-  flex: 0 1 auto;
+  /* Takes the free space of the pane; the text and Information rows keep their size. */
+  flex: 1 1 0;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: var(--space-2);
-  max-height: 55%;
+  min-height: 160px;
   overflow: hidden;
 }
 
@@ -345,11 +347,17 @@
 }
 
 .media-image {
+  flex: 1 1 0;
+  width: 100%;
   min-height: 0;
-  max-width: 100%;
-  max-height: 100%;
   border-radius: var(--radius-card);
   object-fit: contain;
+}
+
+/* Under a thumbnail the path is a caption, not the main content. */
+.detail:has(.media-preview:not([hidden])) .preview {
+  flex: none;
+  max-height: calc(3 * var(--leading-mono) * var(--text-secondary));
 }
 
 .media-caption {
