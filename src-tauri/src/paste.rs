@@ -154,7 +154,7 @@ impl Clipboard for ArboardClipboard {
             biHeight: image.height as i32,
             biPlanes: 1,
             biBitCount: 24,
-            biCompression: BI_RGB.0 as u32,
+            biCompression: BI_RGB.0,
             biSizeImage: (row_stride * height) as u32,
             biXPelsPerMeter: 0,
             biYPelsPerMeter: 0,

@@ -25,7 +25,7 @@ pub enum ThumbError {
     #[allow(dead_code)]
     #[error("thumbnails are not available on this platform")]
     Unsupported,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[error("thumbnail generation timed out")]
     Timeout,
     #[error("thumbnail generation failed: {0}")]
