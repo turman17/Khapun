@@ -217,6 +217,14 @@ export function mockApi(): Api {
       console.info("[mock] open permission", kind);
       return Promise.resolve();
     },
+    resetAccessibility() {
+      console.info("[mock] reset accessibility");
+      return Promise.resolve();
+    },
+    restartApp() {
+      console.info("[mock] restart app");
+      return Promise.resolve();
+    },
     hideWindow() {
       console.info("[mock] hide window");
       return Promise.resolve();
@@ -342,6 +350,10 @@ export function mockSettingsApi(): SettingsApi {
       if (p) p.state = "granted";
       return log("open permission", kind);
     },
+    // Mirrors the real command: drops the stale entry and re-prompts, but
+    // does not itself grant anything (the dialog or System Settings does).
+    resetAccessibility: () => log("reset accessibility"),
+    restartApp: () => log("restart app"),
     completeOnboarding() {
       settings = { ...latest(), onboarded: true };
       publish();

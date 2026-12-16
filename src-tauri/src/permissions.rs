@@ -66,7 +66,7 @@ fn first_time(flag: &AtomicBool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn prompt_accessibility() {
+pub(crate) fn prompt_accessibility() {
     use std::ffi::c_void;
 
     use objc2_foundation::{NSDictionary, NSNumber, NSString};
@@ -88,7 +88,14 @@ fn prompt_accessibility() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn prompt_accessibility() {}
+pub(crate) fn prompt_accessibility() {}
+
+/// Argv for `/usr/bin/tccutil reset Accessibility <bundle_id>`: pure, so
+/// `commands::reset_accessibility` is covered without actually running
+/// tccutil.
+pub(crate) fn tccutil_reset_args(bundle_id: &str) -> Vec<String> {
+    vec!["reset".into(), "Accessibility".into(), bundle_id.into()]
+}
 
 /// Drop the cached keychain probe so the next poll shows a fresh answer.
 pub fn forget_keychain_probe() {
@@ -278,6 +285,14 @@ mod tests {
         assert!(denied.detail.contains("copies"));
         assert_eq!(accessibility_linux(false).state, PermissionState::NotNeeded);
         assert!(accessibility_linux(true).detail.contains("Wayland"));
+    }
+
+    #[test]
+    fn tccutil_reset_args_uses_the_bundle_identifier() {
+        assert_eq!(
+            tccutil_reset_args("dev.turman17.khapun"),
+            vec!["reset", "Accessibility", "dev.turman17.khapun"]
+        );
     }
 
     #[test]

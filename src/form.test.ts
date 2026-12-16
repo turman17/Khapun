@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { SettingsModel } from "./form";
+import { permissionButtons, SettingsModel } from "./form";
 import { DEFAULT_SETTINGS, type Settings } from "./ipc";
 
 /** A backend whose stored settings another window can change behind the model's back. */
@@ -55,4 +55,12 @@ test("a rejected save resolves to the backend message and stores nothing", async
   const model = new SettingsModel(b.api, structuredClone(b.stored));
   expect(await model.save({ hotkeyHistory: "CmdOrCtrl+Shift+X" })).toBe("hotkeyHistory: Already in use");
   expect(model.current.hotkeyHistory).toBe(DEFAULT_SETTINGS.hotkeyHistory);
+});
+
+test("only accessibility gets the recheck buttons, and only while not granted", () => {
+  expect(permissionButtons("accessibility", "notGranted")).toEqual(["primary", "checkAgain", "reset", "restart"]);
+  expect(permissionButtons("accessibility", "granted")).toEqual([]);
+  expect(permissionButtons("accessibility", "notNeeded")).toEqual([]);
+  expect(permissionButtons("keychain", "notGranted")).toEqual(["primary"]);
+  expect(permissionButtons("keychain", "granted")).toEqual([]);
 });

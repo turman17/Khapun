@@ -173,44 +173,127 @@ const STATE_LABELS: Record<PermissionState, string> = {
 
 const POLL_MS = 2000;
 
+/** How long "Check again" leaves "Still not granted" on screen when nothing changed. */
+const STILL_NOT_GRANTED_MS = 3000;
+
+export type PermissionButton = "primary" | "checkAgain" | "reset" | "restart";
+
+/**
+ * Buttons under a card/banner once its permission reads not granted: the one
+ * action every permission gets, plus Accessibility's recheck controls — its
+ * denial can be stale (an older, differently-signed build's TCC entry can
+ * show as on in System Settings but still read "Not granted" here).
+ * Granted and not-needed show none.
+ */
+export function permissionButtons(kind: PermissionKind, state: PermissionState): PermissionButton[] {
+  if (state !== "notGranted") return [];
+  return kind === "accessibility" ? ["primary", "checkAgain", "reset", "restart"] : ["primary"];
+}
+
 /** Cards for every permission; status is polled every 2 s between `start()` and `stop()`. */
 export function permissionCards(api: SettingsApi): { root: HTMLElement; start(): void; stop(): void } {
   const root = el("div", "cards");
   let timer: number | undefined;
   let shown = "";
 
+  function buildCard(s: PermissionStatus): HTMLElement {
+    const card = el("div", "card");
+    const head = el("div", "card-head");
+    const pill = el("span", `state state-${s.state}`, STATE_LABELS[s.state]);
+    head.append(el("div", "card-title", PERMISSION_TITLES[s.kind]), pill);
+    card.append(head, el("p", "card-detail", s.detail));
+
+    const buttons = permissionButtons(s.kind, s.state);
+    if (buttons.length === 0) return card;
+
+    const error = el("div", "field-error");
+    error.hidden = true;
+    const status = el("p", "permission-note");
+    status.hidden = true;
+    let statusTimer: number | undefined;
+    const showStatus = (text: string, autoHide: boolean): void => {
+      status.textContent = text;
+      status.hidden = false;
+      window.clearTimeout(statusTimer);
+      if (autoHide) statusTimer = window.setTimeout(() => (status.hidden = true), STILL_NOT_GRANTED_MS);
+    };
+
+    const actions = el("div", "permission-actions");
+    const primary = el("button", s.kind === "accessibility" ? "button primary" : "button", PERMISSION_ACTIONS[s.kind]);
+    primary.type = "button";
+    primary.addEventListener("click", () => {
+      primary.disabled = true;
+      showError(error, null);
+      // The keychain prompt shows during this call; re-poll right after.
+      void api
+        .openPermission(s.kind)
+        .then(refresh)
+        .catch((e: unknown) => showError(error, errorText(e)))
+        .finally(() => (primary.disabled = false));
+    });
+    actions.append(primary);
+
+    if (buttons.includes("checkAgain")) {
+      const checkAgain = el("button", "button", "Check again");
+      checkAgain.type = "button";
+      checkAgain.addEventListener("click", () => {
+        checkAgain.disabled = true;
+        showError(error, null);
+        void api
+          .permissionStatus()
+          .then((fresh) => {
+            const next = fresh.find((f) => f.kind === "accessibility")?.state;
+            if (next === "notGranted") showStatus("Still not granted", true);
+            else render(fresh);
+          })
+          .catch((e: unknown) => showError(error, errorText(e)))
+          .finally(() => (checkAgain.disabled = false));
+      });
+      actions.append(checkAgain);
+    }
+
+    if (buttons.includes("reset")) {
+      const reset = el("button", "button", "Reset and ask again");
+      reset.type = "button";
+      reset.addEventListener("click", () => {
+        reset.disabled = true;
+        showError(error, null);
+        void api
+          .resetAccessibility()
+          .then(() => showStatus("Turn Khapun on in the dialog or in System Settings, then press Check again.", false))
+          .catch((e: unknown) => showError(error, errorText(e)))
+          .finally(() => (reset.disabled = false));
+      });
+      actions.append(reset);
+    }
+
+    if (buttons.includes("restart")) {
+      const restart = el("button", "button plain", "Restart Khapun");
+      restart.type = "button";
+      restart.addEventListener("click", () => {
+        restart.disabled = true;
+        void api.restartApp().catch((e: unknown) => {
+          showError(error, errorText(e));
+          restart.disabled = false;
+        });
+      });
+      actions.append(restart);
+    }
+
+    card.append(actions);
+    if (buttons.includes("reset")) {
+      card.append(el("p", "permission-note", "If the switch is on but this still says Not granted, reset or restart."));
+    }
+    card.append(status, error);
+    return card;
+  }
+
   // Re-render only on change, so polling doesn't reset focus or an error line.
   const render = (statuses: PermissionStatus[]): void => {
     const key = JSON.stringify(statuses);
     if (key === shown) return;
     shown = key;
-    root.replaceChildren(
-      ...statuses.map((s) => {
-        const card = el("div", "card");
-        const head = el("div", "card-head");
-        const pill = el("span", `state state-${s.state}`, STATE_LABELS[s.state]);
-        head.append(el("div", "card-title", PERMISSION_TITLES[s.kind]), pill);
-        card.append(head, el("p", "card-detail", s.detail));
-        if (s.state === "notGranted") {
-          const button = el("button", "button", PERMISSION_ACTIONS[s.kind]);
-          button.type = "button";
-          button.addEventListener("click", () => {
-            button.disabled = true;
-            showError(error, null);
-            // The keychain prompt shows during this call; re-poll right after.
-            void api
-              .openPermission(s.kind)
-              .then(refresh)
-              .catch((e: unknown) => showError(error, errorText(e)))
-              .finally(() => (button.disabled = false));
-          });
-          const error = el("div", "field-error");
-          error.hidden = true;
-          card.append(button, error);
-        }
-        return card;
-      }),
-    );
+    root.replaceChildren(...statuses.map(buildCard));
   };
 
   const refresh = (): Promise<void> =>

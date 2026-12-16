@@ -1018,6 +1018,34 @@ pub fn open_permission(app: AppHandle, state: State<'_, AppState>, kind: Permiss
     notify_changed(&app);
 }
 
+/// Drop the Accessibility row left by an older build's code identity (a
+/// stale TCC entry: System Settings shows the switch on, Khapun still sees
+/// "Not granted"), then ask again so a fresh row is added. Other platforms:
+/// nothing to reset. Async: tccutil is a subprocess.
+#[tauri::command(async)]
+pub fn reset_accessibility(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_id = app.config().identifier.clone();
+        std::process::Command::new("/usr/bin/tccutil")
+            .args(permissions::tccutil_reset_args(&bundle_id))
+            .output()
+            .map_err(|e| e.to_string())?;
+        permissions::prompt_accessibility();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+/// Relaunch Khapun, e.g. after resetting Accessibility.
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    app.request_restart();
+}
+
 /// Mark onboarding done, then apply encryption if the Keychain step was
 /// skipped (the key is created here then). Async: the keychain may prompt.
 #[tauri::command(async)]

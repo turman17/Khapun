@@ -216,6 +216,9 @@ export interface Api {
   resetHistory(): Promise<void>;
   /** Retries the saved keychain key; keychain only. */
   openPermission: typeof ipc.openPermission;
+  /** macOS: drops the stale TCC entry and re-prompts. */
+  resetAccessibility: typeof ipc.resetAccessibility;
+  restartApp: typeof ipc.restartApp;
 }
 
 function tauriApi(): Api {
@@ -234,6 +237,8 @@ function tauriApi(): Api {
     onHistoryChanged: ipc.onHistoryChanged,
     resetHistory: ipc.resetHistory,
     openPermission: ipc.openPermission,
+    resetAccessibility: ipc.resetAccessibility,
+    restartApp: ipc.restartApp,
     openAccessibilitySettings: () => invoke("open_accessibility_settings"),
     hideWindow: () => win.hide(),
     async showHistory() {
@@ -432,11 +437,66 @@ export function mountList(cfg: ListConfig): ListView {
       "Already listed in System Settings? Remove Khapun there and add it again; each unsigned build has a new identity.",
     ),
   );
-  const bannerButton = button("button primary ax-banner-button", "Grant Accessibility");
+  const bannerButton = button("button primary", "Grant Accessibility");
   bannerButton.addEventListener("click", () => {
     void api.openPermission("accessibility").catch((e: unknown) => reportError("Could not open Accessibility settings", e));
   });
-  banner.append(el("span", "ax-banner-icon", svg("lock")), bannerText, bannerButton);
+
+  // "Still not granted" (Check again) or the reset hint; cleared by the next poll that hides the banner.
+  const bannerStatus = el("p", "permission-note");
+  bannerStatus.hidden = true;
+  let bannerStatusTimer: number | undefined;
+  const showBannerStatus = (text: string, autoHideMs: number | null): void => {
+    bannerStatus.textContent = text;
+    bannerStatus.hidden = false;
+    window.clearTimeout(bannerStatusTimer);
+    if (autoHideMs !== null) bannerStatusTimer = window.setTimeout(() => (bannerStatus.hidden = true), autoHideMs);
+  };
+
+  const checkAgainButton = button("button", "Check again");
+  checkAgainButton.addEventListener("click", () => {
+    checkAgainButton.disabled = true;
+    void permissionStatus()
+      .then((statuses) => {
+        if (showAccessibilityBanner(IS_MAC, statuses)) {
+          showBannerStatus("Still not granted", 3000);
+        } else {
+          bannerShown = false;
+          banner.hidden = true;
+          paint(selection.state());
+        }
+      })
+      .catch((e: unknown) => reportError("Could not check Accessibility", e))
+      .finally(() => (checkAgainButton.disabled = false));
+  });
+
+  const resetButton = button("button", "Reset and ask again");
+  resetButton.addEventListener("click", () => {
+    resetButton.disabled = true;
+    void api
+      .resetAccessibility()
+      .then(() => showBannerStatus("Turn Khapun on in the dialog or in System Settings, then press Check again.", null))
+      .catch((e: unknown) => reportError("Could not reset Accessibility", e))
+      .finally(() => (resetButton.disabled = false));
+  });
+
+  const restartButton = button("button plain", "Restart Khapun");
+  restartButton.addEventListener("click", () => {
+    restartButton.disabled = true;
+    void api.restartApp().catch((e: unknown) => {
+      reportError("Could not restart Khapun", e);
+      restartButton.disabled = false;
+    });
+  });
+
+  const bannerActions = el("div", "permission-actions");
+  bannerActions.append(bannerButton, checkAgainButton, resetButton, restartButton);
+  bannerText.append(
+    bannerActions,
+    el("p", "permission-note", "If the switch is on but this still says Not granted, reset or restart."),
+    bannerStatus,
+  );
+  banner.append(el("span", "ax-banner-icon", svg("lock")), bannerText);
 
   // Body: list | detail.
   const body = el("div", "panes");

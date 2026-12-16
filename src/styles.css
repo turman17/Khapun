@@ -289,6 +289,19 @@ kbd .svg {
   background: color-mix(in srgb, var(--danger), var(--text) 10%);
 }
 
+/* A borderless, link-style button ("Restart Khapun"). */
+.button.plain {
+  border-color: transparent;
+  background: none;
+  color: var(--accent);
+  padding: 0 var(--space-1);
+}
+
+.button.plain:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
 /* A borderless icon button (back chevron, tools). */
 .icon-button {
   display: inline-flex;
@@ -425,6 +438,22 @@ kbd .svg {
 
 .card {
   padding: var(--space-3);
+}
+
+/* Accessibility's extra buttons (Welcome/Settings card, History/Favorites
+   banner): wraps at narrow widths instead of overflowing. */
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.permission-note {
+  margin-top: var(--space-2);
+  color: var(--secondary);
+  font-size: var(--text-secondary);
 }
 
 .field {
