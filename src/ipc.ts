@@ -19,6 +19,10 @@
 //   permission_status() -> PermissionStatus[]
 //   open_permission(kind: PermissionKind)          (keychain: reads or creates the
 //                                                   history key, then encrypts if on)
+//   reset_accessibility()                           (macOS: tccutil resets the stale
+//                                                   TCC entry, then re-prompts; other
+//                                                   platforms: no-op)
+//   restart_app()                                   (relaunches Khapun)
 //   complete_onboarding()
 //   clear_history()                                (favorites kept)
 //   reset_history()                                (every row incl. favorites and their
@@ -261,6 +265,16 @@ export function openPermission(kind: PermissionKind): Promise<void> {
   return invoke("open_permission", { kind });
 }
 
+/** macOS: drops the stale TCC entry (an older build's code identity) and
+ * re-prompts; other platforms: no-op. */
+export function resetAccessibility(): Promise<void> {
+  return invoke("reset_accessibility");
+}
+
+export function restartApp(): Promise<void> {
+  return invoke("restart_app");
+}
+
 export function completeOnboarding(): Promise<void> {
   return invoke("complete_onboarding");
 }
@@ -406,6 +420,8 @@ export interface SettingsApi {
   setSettings: typeof setSettings;
   permissionStatus: typeof permissionStatus;
   openPermission: typeof openPermission;
+  resetAccessibility: typeof resetAccessibility;
+  restartApp: typeof restartApp;
   completeOnboarding: typeof completeOnboarding;
   clearHistory: typeof clearHistory;
   resetHistory: typeof resetHistory;
@@ -425,6 +441,8 @@ export const settingsApi: SettingsApi = {
   setSettings,
   permissionStatus,
   openPermission,
+  resetAccessibility,
+  restartApp,
   completeOnboarding,
   clearHistory,
   resetHistory,

@@ -17,7 +17,8 @@ Direction chosen 2026-12-14: feel like a built-in macOS utility. Windows and Lin
 - Group header: 11px uppercase secondary, 8px top padding.
 - Preview pane: 12px mono, 1.5 line-height, max 55% height; Information rows 13px, label secondary, value primary, hairline between.
 - Footer: 44px, hairline top; left: separator chip (12px) and status; right: primary button "Paste" (accent, white text, 13px, ⏎ glyph) and secondary "Actions ⌘K".
-- Buttons: 28px high, radius 6, 13px; primary accent, secondary surface with hairline.
+- Buttons: 28px high, radius 6, 13px; primary accent, secondary surface with hairline, plain (link-style, no border/background, accent text, underline on hover).
+- Permission recheck row (Welcome/Settings card, History/Favorites banner): the action buttons in one wrapping flex row (gap 8px), a secondary-colour note line below for the standing hint and the transient status ("Still not granted", the reset hint).
 - Toggles: macOS-style switch 26x16. Inputs: 28px, radius 6, hairline, focus ring accent 2px.
 - Cards (Welcome permissions, Settings groups): surface, radius 8, hairline, 12px padding, no shadow.
 - Nav (Settings): 180px column, 13px items, selected = accent 12% pill.

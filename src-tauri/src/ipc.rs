@@ -18,6 +18,10 @@
 //!   permission_status() -> Vec<PermissionStatus>
 //!   open_permission(kind: PermissionKind)          (keychain: reads or creates the
 //!                                                   history key, then encrypts if on)
+//!   reset_accessibility()                           (macOS: tccutil resets the stale
+//!                                                   TCC entry, then re-prompts; other
+//!                                                   platforms: no-op)
+//!   restart_app()                                   (relaunches Khapun)
 //!   complete_onboarding()
 //!   clear_history()                                (favorites kept)
 //!   reset_history()                                (every row incl. favorites and their

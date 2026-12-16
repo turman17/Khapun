@@ -240,6 +240,8 @@ pub fn run() {
             commands::set_settings,
             commands::permission_status,
             commands::open_permission,
+            commands::reset_accessibility,
+            commands::restart_app,
             commands::complete_onboarding,
             commands::clear_history,
             commands::reset_history,
